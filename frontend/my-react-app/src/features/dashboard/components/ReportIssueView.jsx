@@ -153,7 +153,7 @@ export default function ReportIssueView({ onSubmit, isLoading, onCancel }) {
 
     try {
       await onSubmit(formData);
-      setSuccessMsg('Complaint submitted successfully to municipal authorities!');
+      setSuccessMsg('Complaint submitted to FixNear. No representative has been contacted yet.');
       setFormData({
         title: '',
         description: '',
@@ -195,7 +195,7 @@ export default function ReportIssueView({ onSubmit, isLoading, onCancel }) {
             Report a New Issue
           </h1>
           <p className="text-xs sm:text-sm text-slate-500 mt-0.5">
-            Submit a verified complaint to alert local authorities and speed up ward resolution.
+            Report an issue to FixNear, then choose whether to share it with verified representatives.
           </p>
         </div>
       </div>

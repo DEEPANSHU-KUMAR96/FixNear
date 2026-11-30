@@ -112,3 +112,85 @@ export async function deleteAdminIssue(id) {
         throw new Error(getErrorMessage(error), { cause: error });
     }
 }
+
+const adminRequest = async (request) => {
+    try {
+        return (await request).data;
+    } catch (error) {
+        throw new Error(getErrorMessage(error), { cause: error });
+    }
+};
+
+export const getAdminRepresentatives = () =>
+    adminRequest(API_URL.get("admin/representatives", authConfig()));
+
+export const createAdminRepresentative = (data) =>
+    adminRequest(API_URL.post("admin/representatives", data, authConfig()));
+
+export const updateAdminRepresentative = (id, data) =>
+    adminRequest(API_URL.patch(`admin/representatives/${id}`, data, authConfig()));
+
+export const verifyAdminRepresentative = (id, source) =>
+    adminRequest(API_URL.post(`admin/representatives/${id}/verify`, source, authConfig()));
+
+export const setAdminRepresentativeStatus = (id, suspended, reason = "") =>
+    adminRequest(API_URL.patch(
+        `admin/representatives/${id}/status`,
+        { suspended, reason },
+        authConfig()
+    ));
+
+export const addAdminRepresentativeContact = (id, contact) =>
+    adminRequest(API_URL.post(
+        `admin/representatives/${id}/contacts`,
+        contact,
+        authConfig()
+    ));
+
+export const removeAdminRepresentativeContact = (id, contactId) =>
+    adminRequest(API_URL.delete(
+        `admin/representatives/${id}/contacts/${contactId}`,
+        authConfig()
+    ));
+
+export const verifyAdminRepresentativeContact = (id, contactId, source) =>
+    adminRequest(API_URL.post(
+        `admin/representatives/${id}/contacts/${contactId}/verify`,
+        source,
+        authConfig()
+    ));
+
+export const getAdminJurisdictions = () =>
+    adminRequest(API_URL.get("admin/jurisdictions", authConfig()));
+
+export const createAdminJurisdiction = (data) =>
+    adminRequest(API_URL.post("admin/jurisdictions", data, authConfig()));
+
+export const updateAdminJurisdiction = (id, data) =>
+    adminRequest(API_URL.patch(`admin/jurisdictions/${id}`, data, authConfig()));
+
+export const setAdminJurisdictionStatus = (id, status) =>
+    adminRequest(API_URL.patch(
+        `admin/jurisdictions/${id}/status`,
+        { status },
+        authConfig()
+    ));
+
+export const importAdminJurisdictions = (data) =>
+    adminRequest(API_URL.post("admin/jurisdictions/import", data, authConfig()));
+
+export const getRepresentativeAuditLogs = () =>
+    adminRequest(API_URL.get("admin/representative-audit-logs", authConfig()));
+
+export const getAdminRepresentativeNotifications = (filters = {}) =>
+    adminRequest(API_URL.get("admin/representative-notifications", {
+        ...authConfig(),
+        params: filters,
+    }));
+
+export const updateAdminRepresentativeResponse = (id, responseStatus) =>
+    adminRequest(API_URL.patch(
+        `admin/representative-notifications/${id}/response`,
+        { responseStatus },
+        authConfig()
+    ));

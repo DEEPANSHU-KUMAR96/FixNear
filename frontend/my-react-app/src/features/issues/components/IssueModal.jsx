@@ -176,7 +176,7 @@ export default function IssueModal({
                                 {editingIssue ? 'Edit Issue Details' : 'Report an Issue'}
                             </h2>
                             <p className="text-slate-500 text-xs sm:text-sm mt-1">
-                                Directly synchronized with municipal authorities
+                                Reported to FixNear; authority sharing requires your separate consent
                             </p>
                         </div>
 

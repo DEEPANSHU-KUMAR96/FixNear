@@ -58,7 +58,7 @@ export default function DashboardOverview({
             </div>
             <h3 className="text-base font-bold text-slate-900 mb-1">No Complaints Reported Yet</h3>
             <p className="text-xs text-slate-500 max-w-sm mx-auto mb-5">
-              Notice a civic problem like broken streetlights or potholes? Report it to notify authorities.
+              Notice a civic problem like broken streetlights or potholes? Report it to FixNear and choose whether to share it with representatives.
             </p>
             <button
               type="button"

@@ -146,7 +146,7 @@ export default function IssuesDemoSection({
 
         <div className="mt-10 pt-6 border-t border-slate-200/60 flex flex-col sm:flex-row items-center justify-between gap-4">
           <p className="text-xs text-slate-500 text-center sm:text-left">
-            Spotted a civic problem in your neighborhood? Report it now and notify local authorities.
+            Spotted a civic problem in your neighborhood? Report it to FixNear and choose whether to share it with verified representatives.
           </p>
           <div className="flex items-center gap-3 shrink-0">
             <button

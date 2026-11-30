@@ -78,7 +78,7 @@ export async function createIssue(data) {
         const response = await Api.post('issues/create', payload);
         return response.data;
     } catch (err) {
-        const error = new Error(getErrorMessage(err));
+        const error = new Error(getErrorMessage(err), { cause: err });
         error.response = err.response ? { data: err.response.data, status: err.response.status } : undefined;
         throw error;
     }
@@ -121,6 +121,60 @@ export async function getSingleIssue(id) {
     } catch (err) {
         const error = new Error(getErrorMessage(err));
         throw error;
+    }
+}
+
+export async function getIssueRepresentativeConnect(id) {
+    try {
+        const response = await Api.get(`issues/${id}/representative-connect`);
+        return response.data;
+    } catch (err) {
+        throw new Error(getErrorMessage(err), { cause: err });
+    }
+}
+
+export async function getIssueRepresentativeNotifications(id) {
+    try {
+        const response = await Api.get(`issues/${id}/representative-notifications`);
+        return response.data;
+    } catch (err) {
+        throw new Error(getErrorMessage(err), { cause: err });
+    }
+}
+
+export async function sendIssueRepresentativeEmails(id, payload) {
+    try {
+        const response = await Api.post(`issues/${id}/representative-notifications`, payload);
+        return response.data;
+    } catch (err) {
+        throw new Error(getErrorMessage(err), { cause: err });
+    }
+}
+
+export async function createIssueWhatsAppShare(id, payload) {
+    try {
+        const response = await Api.post(`issues/${id}/whatsapp-share`, payload);
+        return response.data;
+    } catch (err) {
+        throw new Error(getErrorMessage(err), { cause: err });
+    }
+}
+
+export async function revokeIssueShare(id, shareId) {
+    try {
+        const response = await Api.post(`issues/${id}/shares/${shareId}/revoke`);
+        return response.data;
+    } catch (err) {
+        throw new Error(getErrorMessage(err), { cause: err });
+    }
+}
+
+export async function getSharedIssue(token) {
+    try {
+        const response = await Api.get(`issues/shared/${encodeURIComponent(token)}`);
+        return response.data;
+    } catch (err) {
+        throw new Error(getErrorMessage(err), { cause: err });
     }
 }
 

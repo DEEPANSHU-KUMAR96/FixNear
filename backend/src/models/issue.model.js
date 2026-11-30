@@ -81,7 +81,12 @@ const issueSchema = mongoose.Schema({
         type: mongoose.Schema.Types.ObjectId,
         ref: 'Issue',
         default: null,
-    }
+    },
+
+    representativeContext: {
+        type: mongoose.Schema.Types.Mixed,
+        default: undefined,
+    },
 }, { timestamps: true });
 
 issueSchema.index({ geoLocation: "2dsphere" });

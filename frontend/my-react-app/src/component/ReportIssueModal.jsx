@@ -177,7 +177,7 @@ export default function ReportIssueModal({
                 Report an Issue
               </h2>
               <p className="text-slate-500 text-xs sm:text-sm mt-1">
-                Provide details below to help municipal authorities dispatch assistance quickly.
+                Provide details to report this issue to FixNear. You can choose separately whether to share it with representatives.
               </p>
             </div>
 

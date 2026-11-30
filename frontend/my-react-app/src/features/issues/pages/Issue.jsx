@@ -151,14 +151,14 @@ const Issue = () => {
 
   const handleUpvoteIssue = async (id) => {
     if (!isAuthenticated) {
-      alert('Please log in to upvote issues.');
+      alert('Please log in to support issues.');
       navigate('/login');
       return;
     }
     try {
       await upvoteIssue(id);
     } catch (err) {
-      alert(err?.message || 'Failed to update upvote');
+      alert(err?.message || 'Failed to update your support');
     }
   };
 

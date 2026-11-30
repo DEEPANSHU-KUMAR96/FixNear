@@ -7,6 +7,7 @@ import Home from "../pages/Home";
 import Issue from "../features/issues/pages/Issue";
 import Admin from "../features/admin/pages/Admin";
 import UserDashboard from "../features/dashboard/pages/UserDashboard";
+import SharedComplaint from "../features/issues/pages/SharedComplaint";
 
 const router = createBrowserRouter([
     {
@@ -20,6 +21,10 @@ const router = createBrowserRouter([
     {
         path: "/issues",
         element: <Issue />
+    },
+    {
+        path: "/shared-complaints/:token",
+        element: <SharedComplaint />
     },
     {
         path: "/admin",

@@ -19,6 +19,9 @@ import UsersTab from "../components/UsersTab";
 import InquiriesTab from "../components/InquiriesTab";
 import DuplicatesTab from "../components/DuplicatesTab";
 import AdminMapTab from "../components/AdminMapTab";
+import RepresentativesTab from "../components/RepresentativesTab";
+import JurisdictionsTab from "../components/JurisdictionsTab";
+import RepresentativeActivityTab from "../components/RepresentativeActivityTab";
 
 const Admin = () => {
     const { isAuthenticated, user, logout } = useAuth();
@@ -252,6 +255,9 @@ const Admin = () => {
                             updatingId={inqUpdatingId}
                         />
                     )}
+                    {activeTab === "Representatives" && <RepresentativesTab />}
+                    {activeTab === "Jurisdictions" && <JurisdictionsTab />}
+                    {activeTab === "Representative Activity" && <RepresentativeActivityTab />}
                 </main>
             </div>
         </div>

@@ -10,22 +10,57 @@ import {
     updateIssueStatus,
     toggleUpvoteIssue
 } from '../controllers/issue.controller.js';
-import { protect } from '../middlewares/auth.middleware.js';
+import { optionalProtect, protect } from '../middlewares/auth.middleware.js';
 import { adminMiddleware } from '../middlewares/admin.middleware.js';
 import { parseIssueImage } from '../middlewares/issue-image.middleware.js';
 import { createIssueValidator } from '../validators/issue.validator.js';
+import { rateLimitByUser } from "../middlewares/rate-limit.middleware.js";
+import {
+    createWhatsAppShare,
+    getIssueRepresentativeConnect,
+    getIssueRepresentativeNotifications,
+    getSharedIssue,
+    revokeIssueShare,
+    sendRepresentativeEmails,
+} from "../controllers/representative-escalation.controller.js";
 
 const router = Router();
 
 router.post('/create', protect, parseIssueImage, createIssueValidator, createIssue);
 
-router.get('/all', getAllIssues);
+router.get("/shared/:token", getSharedIssue);
+
+router.get('/all', optionalProtect, getAllIssues);
 
 router.get('/get-issue', protect, getIssue);
 
 router.get('/my', protect, searchIssues);
 
-router.get('/:id', getSingleIssue);
+router.get(
+    "/:id/representative-connect",
+    protect,
+    getIssueRepresentativeConnect
+);
+router.get(
+    "/:id/representative-notifications",
+    protect,
+    getIssueRepresentativeNotifications
+);
+router.post(
+    "/:id/representative-notifications",
+    protect,
+    rateLimitByUser({ scope: "representative-email", limit: 5, windowMs: 60 * 60 * 1000 }),
+    sendRepresentativeEmails
+);
+router.post(
+    "/:id/whatsapp-share",
+    protect,
+    rateLimitByUser({ scope: "representative-whatsapp", limit: 10, windowMs: 60 * 60 * 1000 }),
+    createWhatsAppShare
+);
+router.post("/:id/shares/:shareId/revoke", protect, revokeIssueShare);
+
+router.get('/:id', protect, getSingleIssue);
 
 router.patch('/:id', protect, parseIssueImage, updateIssue);
 

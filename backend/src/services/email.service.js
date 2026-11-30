@@ -124,11 +124,16 @@ export const sendEmail = async ({ to, subject, text, html }) => {
 
         return response.data;
     } catch (error) {
+        const category = getFailureCategory(error);
+        const status = error?.response?.status;
         console.error("Gmail API email delivery failed:", {
-            category: getFailureCategory(error),
-            status: error?.response?.status,
+            category,
+            status,
         });
-        throw new Error("Gmail API email delivery failed");
+        const deliveryError = new Error("Gmail API email delivery failed");
+        deliveryError.code = category;
+        deliveryError.deliveryOutcomeUnknown = !Number.isInteger(status) || status >= 500;
+        throw deliveryError;
     }
 };
 

@@ -12,14 +12,16 @@ export default function IssueCard({
             ? item.upvotes.length
             : (typeof item.upvotes === 'number' ? item.upvotes : 0));
 
-    const isUpvoted = Boolean(
+    const isUpvoted = typeof item.isUpvoted === "boolean"
+        ? item.isUpvoted
+        : Boolean(
         currentUserId &&
         Array.isArray(item.upvotes) &&
         item.upvotes.some((id) => {
             const normalizedId = typeof id === 'string' ? id : id?._id || id?.id || id?.toString();
             return normalizedId === (currentUserId?._id || currentUserId?.id || currentUserId?.toString());
         })
-    );
+        );
 
     return (
         <div className="bg-white rounded-2xl p-5 border border-slate-200/80 shadow-2xs hover:shadow-md transition-all flex flex-col justify-between">
@@ -102,17 +104,18 @@ export default function IssueCard({
                         <button
                             type="button"
                             onClick={() => onUpvote && onUpvote(item._id)}
+                            aria-pressed={isUpvoted}
                             className={`flex items-center gap-1.5 px-3 py-1.5 rounded-lg border text-xs font-medium transition cursor-pointer ${
                                 isUpvoted
                                     ? 'bg-emerald-50 text-emerald-700 border-emerald-300 shadow-2xs'
                                     : 'bg-slate-50 hover:bg-emerald-50 text-slate-700 hover:text-emerald-700 border-slate-200 hover:border-emerald-200'
                             }`}
-                            title={isUpvoted ? "Remove upvote" : "Upvote this issue"}
+                            title={isUpvoted ? "Withdraw your support" : "Support this issue"}
                         >
                             <svg className="w-3.5 h-3.5 text-emerald-600 shrink-0" fill="none" stroke="currentColor" viewBox="0 0 24 24">
                                 <path strokeLinecap="round" strokeLinejoin="round" strokeWidth={2.5} d="M5 15l7-7 7 7" />
                             </svg>
-                            <span>Upvote ({upvotesCount})</span>
+                            <span>{isUpvoted ? "Supported" : "Support"} ({upvotesCount})</span>
                         </button>
                     </div>
 

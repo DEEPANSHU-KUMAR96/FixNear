@@ -13,6 +13,9 @@ export default function AdminSidebar({
         { tab: "Duplicates", icon: "🔍" },
         { tab: "Users", icon: "👥" },
         { tab: "Inquiries", icon: "✉️" },
+        { tab: "Representatives", icon: "🏛️" },
+        { tab: "Jurisdictions", icon: "🗺️" },
+        { tab: "Representative Activity", icon: "📨" },
     ];
 
     return (

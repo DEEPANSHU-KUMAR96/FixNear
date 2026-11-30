@@ -1,4 +1,5 @@
 import { useState } from 'react';
+import RepresentativeConnectPanel from '../../issues/components/RepresentativeConnectPanel';
 
 const CATEGORY_IMAGES = {
   Water: 'https://images.unsplash.com/photo-1584467735815-f778f274e296?auto=format&fit=crop&w=300&q=80',
@@ -34,6 +35,7 @@ export default function ComplaintItem({
   onDelete,
 }) {
   const [menuOpen, setMenuOpen] = useState(false);
+  const [connectOpen, setConnectOpen] = useState(false);
 
   const upvotesCount = typeof issue.upvotesCount === 'number'
     ? issue.upvotesCount
@@ -104,7 +106,8 @@ export default function ComplaintItem({
           <div className="flex items-center gap-2">
             <span
               className="inline-flex items-center gap-1 text-[11px] font-semibold text-emerald-700 bg-emerald-50 px-2 py-0.5 rounded-full border border-emerald-200/60"
-              title={`${upvotesCount} community upvotes`}
+              title={`${upvotesCount} people support this complaint`}
+              aria-label={`${upvotesCount} community supporters`}
             >
               <svg className="w-3 h-3 text-emerald-600" fill="none" stroke="currentColor" viewBox="0 0 24 24">
                 <path strokeLinecap="round" strokeLinejoin="round" strokeWidth="2.5" d="M5 15l7-7 7 7" />
@@ -132,7 +135,17 @@ export default function ComplaintItem({
           </button>
 
           {menuOpen && (
-            <div className="absolute right-0 mt-2 w-36 bg-white rounded-xl shadow-lg border border-slate-100 py-1.5 z-30 animate-fadeIn">
+            <div className="absolute right-0 mt-2 w-48 bg-white rounded-xl shadow-lg border border-slate-100 py-1.5 z-30 animate-fadeIn">
+              <button
+                type="button"
+                onClick={() => {
+                  setMenuOpen(false);
+                  setConnectOpen(true);
+                }}
+                className="flex items-center gap-2 w-full px-3 py-1.5 text-xs text-emerald-800 hover:bg-emerald-50 transition"
+              >
+                Connect representatives
+              </button>
               <button
                 type="button"
                 onClick={() => {
@@ -164,6 +177,12 @@ export default function ComplaintItem({
           )}
         </div>
       </div>
+      {connectOpen && (
+        <RepresentativeConnectPanel
+          issue={issue}
+          onClose={() => setConnectOpen(false)}
+        />
+      )}
     </div>
   );
 }

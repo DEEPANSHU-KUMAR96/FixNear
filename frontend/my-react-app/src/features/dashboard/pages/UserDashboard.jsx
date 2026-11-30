@@ -36,6 +36,8 @@ export default function UserDashboard() {
     status: 'Reported',
     description: '',
     image: null,
+    latitude: null,
+    longitude: null,
   });
   const [isSubmitting, setIsSubmitting] = useState(false);
   const [submitError, setSubmitError] = useState('');
@@ -100,7 +102,7 @@ export default function UserDashboard() {
     setIsSubmitting(true);
     try {
       await createIssue(formData);
-      showToast('Complaint reported successfully! Municipal team notified.');
+      showToast('Complaint reported successfully to FixNear.');
       setActiveTab('complaints');
       // Refresh to ensure sync with database
       fetchMyIssues().catch(() => {});
@@ -114,6 +116,7 @@ export default function UserDashboard() {
 
   const handleOpenEdit = (issue) => {
     setEditingIssue(issue);
+    const coordinates = issue.geoLocation?.coordinates;
     setEditFormData({
       title: issue.title || '',
       category: issue.category || 'Road',
@@ -122,6 +125,8 @@ export default function UserDashboard() {
       status: issue.status || 'Reported',
       description: issue.description || '',
       image: null,
+      latitude: Array.isArray(coordinates) ? coordinates[1] : null,
+      longitude: Array.isArray(coordinates) ? coordinates[0] : null,
     });
     setSubmitError('');
     setSubmitSuccess('');

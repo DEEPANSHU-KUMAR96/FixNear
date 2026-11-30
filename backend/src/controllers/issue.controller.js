@@ -1,7 +1,49 @@
+import mongoose from "mongoose";
 import Issue from "../models/issue.model.js";
 import Notification from "../models/notification.model.js";
 import User from "../models/user.model.js";
 import { uploadIssueImage } from "../services/imagekit.service.js";
+import { lookupRepresentativesForPoint } from "../services/representative-mapping.service.js";
+import { toIssueView, toPublicIssueView } from "../utils/issue-view.utils.js";
+import { parseCoordinate } from "../utils/representative-mapping.utils.js";
+
+const unavailableRepresentativeContext = (code, message) => ({
+    mappingStatus: "unavailable",
+    matches: [],
+    warnings: [{ code, message }],
+    evaluatedAt: new Date(),
+});
+
+const getRepresentativeContext = async (issue) => {
+    const coordinates = issue.geoLocation?.coordinates;
+    if (
+        issue.geoLocation?.type !== "Point" ||
+        !Array.isArray(coordinates) ||
+        coordinates.length !== 2
+    ) {
+        return unavailableRepresentativeContext(
+            "complaint_location_unavailable",
+            "Add a map pin to identify local representative jurisdictions."
+        );
+    }
+
+    const mapping = await lookupRepresentativesForPoint({
+        longitude: coordinates[0],
+        latitude: coordinates[1],
+        category: issue.category,
+    });
+    return {
+        mappingStatus: mapping.mappingStatus,
+        matches: mapping.matches.map((group) => ({
+            kind: group.kind,
+            status: group.status,
+            jurisdictionIds: group.jurisdictions.map((item) => item._id),
+            representativeIds: group.representatives.map((item) => item.id),
+        })),
+        warnings: mapping.warnings,
+        evaluatedAt: new Date(),
+    };
+};
 
 const uploadImageFromRequest = async (req, res) => {
     if (!req.file) return null;
@@ -30,8 +72,8 @@ export const createIssue = async (req, res) => {
             message: "Title, description, category, and location are required",
         });
     }
-    const hasLatitude = latitude !== undefined && latitude !== "";
-    const hasLongitude = longitude !== undefined && longitude !== "";
+    const hasLatitude = latitude !== undefined && latitude !== null && String(latitude).trim() !== "";
+    const hasLongitude = longitude !== undefined && longitude !== null && String(longitude).trim() !== "";
 
     if (hasLatitude !== hasLongitude) {
         return res.status(400).json({
@@ -43,8 +85,8 @@ export const createIssue = async (req, res) => {
     let geoLocation;
 
     if (hasLatitude && hasLongitude) {
-        const lat = Number(latitude);
-        const lng = Number(longitude);
+        const lat = parseCoordinate(String(latitude));
+        const lng = parseCoordinate(String(longitude));
 
         if (
             !Number.isFinite(lat) ||
@@ -80,6 +122,17 @@ export const createIssue = async (req, res) => {
             ...(geoLocation && { geoLocation }),
             createdBy: req.user._id,
         });
+
+        try {
+            issue.representativeContext = await getRepresentativeContext(issue);
+            await issue.save();
+        } catch (mappingError) {
+            console.error("Could not tag complaint with representative jurisdictions:", mappingError);
+            issue.representativeContext = unavailableRepresentativeContext(
+                "representative_mapping_unavailable",
+                "Representative mapping is temporarily unavailable; no representative was assigned."
+            );
+        }
 
         await Notification.create({
             userId: req.user._id,
@@ -135,7 +188,9 @@ export const createIssue = async (req, res) => {
 
 export const getAllIssues = async (req, res) => {
     try {
-        const issues = await Issue.find().sort({ _id: -1 }).populate("createdBy", "name email");
+        const issues = await Issue.find()
+            .select("-createdBy -geoLocation -representativeContext")
+            .sort({ _id: -1 });
 
         if (!issues) {
             return res.status(404).json({
@@ -146,7 +201,7 @@ export const getAllIssues = async (req, res) => {
         return res.status(200).json({
             success: true,
             message: "All issues fetched successfully",
-            issues,
+            issues: issues.map((issue) => toPublicIssueView(issue, req.user?._id)),
         });
     } catch (error) {
         console.error("Failed to fetch all issues:", error);
@@ -170,7 +225,7 @@ export const getIssue = async (req, res) => {
         return res.status(200).json({
             success: true,
             message: "Issues fetched successfully",
-            issues,
+            issues: issues.map((issue) => toIssueView(issue, req.user._id)),
         });
     } catch (error) {
         console.error("Failed to get issues:", error);
@@ -182,9 +237,24 @@ export const getIssue = async (req, res) => {
 };
 
 export const getSingleIssue = async (req, res) => {
+    if (!mongoose.isObjectIdOrHexString(req.params.id)) {
+        return res.status(400).json({
+            success: false,
+            message: "Invalid issue ID",
+        });
+    }
     try {
-        const issue = await Issue.findById(req.params.id).populate("createdBy", "name email");
+        const issue = await Issue.findById(req.params.id);
         if (!issue) {
+            return res.status(404).json({
+                success: false,
+                message: "Issue not found",
+            });
+        }
+        if (
+            req.user.role !== "admin" &&
+            String(issue.createdBy) !== String(req.user._id)
+        ) {
             return res.status(404).json({
                 success: false,
                 message: "Issue not found",
@@ -193,7 +263,7 @@ export const getSingleIssue = async (req, res) => {
         return res.status(200).json({
             success: true,
             message: "Issue fetched successfully",
-            issue,
+            issue: toIssueView(issue, req.user._id),
         });
     } catch (error) {
         console.error("Failed to get issue:", error);
@@ -210,12 +280,61 @@ export const updateIssue = async (req, res) => {
         ? ["title", "description", "category", "location", "status", "priority"]
         : ["title", "description", "category", "location", "priority"];
 
-    if (!updates || typeof updates !== "object" || Array.isArray(updates) ||
-        (!allowedFields.some((field) => Object.hasOwn(updates, field)) && !req.file)) {
+    if (!updates || typeof updates !== "object" || Array.isArray(updates)) {
         return res.status(400).json({
             success: false,
             message: "At least one issue field is required",
         });
+    }
+    const hasLatitude = Object.hasOwn(updates, "latitude");
+    const hasLongitude = Object.hasOwn(updates, "longitude");
+    const hasCoordinates = hasLatitude && hasLongitude;
+    if (
+        hasLatitude !== hasLongitude ||
+        (!allowedFields.some((field) => Object.hasOwn(updates, field)) &&
+            !req.file &&
+            !hasCoordinates)
+    ) {
+        return res.status(400).json({
+            success: false,
+            message: hasLatitude !== hasLongitude
+                ? "Both latitude and longitude are required together"
+                : "At least one issue field is required",
+        });
+    }
+
+    let updatedGeoLocation;
+    if (hasCoordinates) {
+        const hasLatitudeValue = updates.latitude !== null &&
+            updates.latitude !== undefined &&
+            String(updates.latitude).trim() !== "";
+        const hasLongitudeValue = updates.longitude !== null &&
+            updates.longitude !== undefined &&
+            String(updates.longitude).trim() !== "";
+        if (hasLatitudeValue !== hasLongitudeValue) {
+            return res.status(400).json({
+                success: false,
+                message: "Both latitude and longitude are required together",
+            });
+        }
+        if (hasLatitudeValue) {
+            const lat = parseCoordinate(String(updates.latitude));
+            const lng = parseCoordinate(String(updates.longitude));
+            if (
+                !Number.isFinite(lat) ||
+                !Number.isFinite(lng) ||
+                lat < -90 || lat > 90 ||
+                lng < -180 || lng > 180
+            ) {
+                return res.status(400).json({
+                    success: false,
+                    message: "Invalid geographical coordinates",
+                });
+            }
+            updatedGeoLocation = { type: "Point", coordinates: [lng, lat] };
+        } else {
+            updatedGeoLocation = null;
+        }
     }
 
     try {
@@ -238,6 +357,23 @@ export const updateIssue = async (req, res) => {
                 issue[field] = updates[field];
             }
         }
+        const locationChanged = Object.hasOwn(updates, "location");
+        const categoryChanged = Object.hasOwn(updates, "category");
+        if (hasCoordinates) {
+            issue.geoLocation = updatedGeoLocation || undefined;
+        } else if (locationChanged) {
+            issue.geoLocation = undefined;
+        }
+        if (locationChanged || categoryChanged || hasCoordinates) {
+            issue.representativeContext = await getRepresentativeContext(issue)
+                .catch((mappingError) => {
+                    console.error("Could not refresh representative jurisdiction tags:", mappingError);
+                    return unavailableRepresentativeContext(
+                        "representative_mapping_unavailable",
+                        "Representative mapping is temporarily unavailable; no representative was assigned."
+                    );
+                });
+        }
         if (uploadedImage) {
             issue.image = uploadedImage.url;
         }
@@ -246,7 +382,7 @@ export const updateIssue = async (req, res) => {
         return res.status(200).json({
             success: true,
             message: "Issue updated successfully",
-            issue,
+            issue: toIssueView(issue, req.user._id),
         });
     } catch (error) {
         if (error.name === "ValidationError" || error.name === "CastError") {
@@ -399,7 +535,7 @@ export const searchIssues = async (req, res) => {
         return res.status(200).json({
             success: true,
             message: "Issues fetched successfully",
-            issues,
+            issues: issues.map((issue) => toIssueView(issue, req.user._id)),
         });
     } catch (error) {
         console.error("Failed to search issues:", error);
@@ -446,22 +582,22 @@ export const toggleUpvoteIssue = async (req, res) => {
         if (isUpvoted && issue.createdBy && issue.createdBy.toString() !== userId.toString()) {
             await Notification.create({
                 userId: issue.createdBy,
-                title: "New Upvote Received",
-                message: `Your issue "${issue.title}" received a new community upvote.`,
+                title: "New community support",
+                message: `Someone supported your issue "${issue.title}".`,
                 type: "upvote",
                 issueId: issue._id,
                 read: false,
             }).catch(() => { });
         }
 
-        await issue.populate("createdBy", "name email");
+        const publicIssue = toPublicIssueView(issue, userId);
 
         return res.status(200).json({
             success: true,
             message: isUpvoted ? "Issue upvoted successfully" : "Upvote removed successfully",
             isUpvoted,
             upvotesCount: issue.upvotesCount,
-            issue,
+            issue: publicIssue,
         });
     } catch (error) {
         console.error("Failed to toggle upvote:", error);
