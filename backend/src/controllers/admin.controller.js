@@ -1,6 +1,7 @@
 import mongoose from "mongoose";
 import Contact from "../models/contact.model.js";
 import Issue from "../models/issue.model.js";
+import IssueEscalation from "../models/issue-escalation.model.js";
 import User from "../models/user.model.js";
 import Notification from "../models/notification.model.js";
 
@@ -212,6 +213,27 @@ export const updateAdminIssueStatus = async (req, res) => {
         });
         await issue.save();
         await issue.populate("createdBy", "name email");
+
+        if (status === "Resolved") {
+            try {
+                await IssueEscalation.findOneAndUpdate(
+                    {
+                        issueId: issue._id,
+                        escalationStatus: { $nin: ["cancelled", "exhausted", "resolved"] },
+                    },
+                    {
+                        $set: {
+                            escalationStatus: "resolved",
+                            nextEscalationAt: null,
+                            resolvedAt: new Date(),
+                        },
+                    },
+                    { new: true, runValidators: true }
+                );
+            } catch (escalationErr) {
+                console.error("Failed to resolve issue escalation:", escalationErr);
+            }
+        }
 
         // Notify the reporting citizen of status update
         if (issue.createdBy) {

@@ -1,7 +1,10 @@
 import mongoose from "mongoose";
 import Issue from "../models/issue.model.js";
+import EscalationRule from "../models/escalation-rule.model.js";
+import IssueEscalation from "../models/issue-escalation.model.js";
 import Notification from "../models/notification.model.js";
 import User from "../models/user.model.js";
+import { buildInitialSlaSchedule } from "../services/escalation-sla.service.js";
 import { uploadIssueImage } from "../services/imagekit.service.js";
 import { lookupRepresentativesForPoint } from "../services/representative-mapping.service.js";
 import { toIssueView, toPublicIssueView } from "../utils/issue-view.utils.js";
@@ -59,6 +62,42 @@ const uploadImageFromRequest = async (req, res) => {
                 : "Failed to upload issue image",
         });
         return false;
+    }
+};
+
+const initializeIssueEscalation = async (issue) => {
+    try {
+        const rule = await EscalationRule.findOne({
+            category: issue.category,
+            priority: issue.priority,
+            isActive: true,
+        }).lean();
+
+        if (!rule) {
+            console.warn(
+                `No active escalation rule found for category "${issue.category}" and priority "${issue.priority}" (issue ${issue._id}); skipping SLA escalation initialization.`
+            );
+            return null;
+        }
+
+        const { dueAt, nextEscalationAt } = buildInitialSlaSchedule({ issue, rule });
+        const isResolved = issue.status === "Resolved";
+
+        return await IssueEscalation.create({
+            issueId: issue._id,
+            ruleId: rule._id,
+            dueAt,
+            nextEscalationAt: isResolved ? null : nextEscalationAt,
+            escalationStatus: isResolved ? "resolved" : "active",
+            ...(isResolved && { resolvedAt: new Date() }),
+        });
+    } catch (error) {
+        if (error?.code === 11000) {
+            console.warn(`Duplicate IssueEscalation prevented for issue ${issue._id}.`);
+            return null;
+        }
+        console.error(`Failed to initialize SLA escalation for issue ${issue._id}:`, error);
+        return null;
     }
 };
 
@@ -133,6 +172,8 @@ export const createIssue = async (req, res) => {
                 "Representative mapping is temporarily unavailable; no representative was assigned."
             );
         }
+
+        await initializeIssueEscalation(issue);
 
         await Notification.create({
             userId: req.user._id,
