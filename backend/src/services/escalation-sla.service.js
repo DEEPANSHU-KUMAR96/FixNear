@@ -21,6 +21,39 @@ export const calculateSlaDeadline = ({ createdAt, slaHours }) => {
 };
 
 /**
+ * Determine the next eligible escalation level greater than currentLevel.
+ */
+export const getNextEscalationLevel = ({
+    escalationLevels = [],
+    currentLevel = 0,
+}) => {
+    if (!Array.isArray(escalationLevels)) {
+        throw new Error("Escalation levels must be an array");
+    }
+
+    if (!Number.isInteger(currentLevel) || currentLevel < 0) {
+        throw new Error("Invalid current escalation level");
+    }
+
+    const nextLevel = escalationLevels
+        .filter((item) => Number.isInteger(item?.level) && item.level > currentLevel)
+        .sort((a, b) => a.level - b.level)[0];
+
+    if (!nextLevel) {
+        return null;
+    }
+
+    if (
+        !Number.isFinite(nextLevel.afterHours) ||
+        nextLevel.afterHours < 1
+    ) {
+        throw new Error("Invalid escalation deadline");
+    }
+
+    return nextLevel;
+};
+
+/**
  * Find the next escalation deadline.
  *
  * afterHours means total elapsed hours since
@@ -37,27 +70,13 @@ export const calculateNextEscalationAt = ({
         throw new Error("Invalid complaint creation date");
     }
 
-    if (!Array.isArray(escalationLevels)) {
-        throw new Error("Escalation levels must be an array");
-    }
-
-    if (!Number.isInteger(currentLevel) || currentLevel < 0) {
-        throw new Error("Invalid current escalation level");
-    }
-
-    const nextLevel = escalationLevels
-        .filter((item) => item.level > currentLevel)
-        .sort((a, b) => a.level - b.level)[0];
+    const nextLevel = getNextEscalationLevel({
+        escalationLevels,
+        currentLevel,
+    });
 
     if (!nextLevel) {
         return null;
-    }
-
-    if (
-        !Number.isFinite(nextLevel.afterHours) ||
-        nextLevel.afterHours < 1
-    ) {
-        throw new Error("Invalid escalation deadline");
     }
 
     return addHours(startDate, nextLevel.afterHours);
