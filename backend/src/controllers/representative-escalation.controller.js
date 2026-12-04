@@ -244,7 +244,7 @@ export const sendRepresentativeEmails = async (req, res) => {
                                 errorCode: outcomeUnknown ? "gmail_outcome_unknown" : "gmail_send_failed",
                             },
                         },
-                        { new: true }
+                        { returnDocument: "after" }
                     );
                     if (!saved) throw new Error("Email outcome status could not be recorded");
                     results.push({
@@ -279,7 +279,7 @@ export const sendRepresentativeEmails = async (req, res) => {
                             errorCode: "",
                         },
                     },
-                    { new: true }
+                    { returnDocument: "after" }
                 );
                 if (!saved) throw new Error("Accepted email status could not be recorded");
                 results.push({
@@ -448,7 +448,7 @@ export const revokeIssueShare = async (req, res) => {
                 expiresAt: { $gt: new Date() },
             },
             { $set: { revokedAt: new Date() } },
-            { new: true }
+            { returnDocument: "after" }
         );
         if (!share) {
             return res.status(404).json({

@@ -297,7 +297,7 @@ export const setRepresentativeSuspended = async (req, res) => {
                     updatedBy: req.user._id,
                 },
             },
-            { new: true, runValidators: true }
+            { returnDocument: "after", runValidators: true }
         ));
         if (!representative) {
             return res.status(404).json({ success: false, message: "Representative not found" });

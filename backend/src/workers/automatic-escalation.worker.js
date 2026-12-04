@@ -19,15 +19,48 @@ const LOCK_NAME = "automatic-escalation-worker";
 const DEFAULT_INTERVAL_MS = 60 * 1000;
 const LOCK_LEASE_MS = 2 * 60 * 1000;
 const ATTEMPT_LEASE_MS = 2 * 60 * 1000;
+const DEFAULT_SEND_TIMEOUT_MS = 30 * 1000;
 const DEFAULT_RETRY_BASE_MS = 5 * 60 * 1000;
 const MAX_RETRY_BACKOFF_MS = 60 * 60 * 1000;
 const DEFAULT_PAGE_SIZE = 50;
 const DEFAULT_MAX_RECORDS_PER_CYCLE = 250;
 const ACTIVE_ESCALATION_STATUSES = ["active", "overdue", "escalated"];
 
+const REQUIRED_WORKER_INDEXES = [
+    {
+        label: "EscalationAttempt",
+        modelKey: "EscalationAttemptModel",
+        unique: true,
+        keys: [["escalationId", 1], ["level", 1]],
+    },
+    {
+        label: "WorkerLock",
+        modelKey: "WorkerLockModel",
+        unique: true,
+        keys: [["name", 1]],
+    },
+    {
+        label: "IssueEscalation",
+        modelKey: "IssueEscalationModel",
+        unique: true,
+        keys: [["issueId", 1]],
+    },
+    {
+        label: "IssueEscalation",
+        modelKey: "IssueEscalationModel",
+        unique: false,
+        keys: [
+            ["escalationStatus", 1],
+            ["manualReconciliationRequired", 1],
+            ["nextRetryAt", 1],
+            ["nextEscalationAt", 1],
+        ],
+    },
+];
+
 let isCycleRunningLocally = false;
-let isShuttingDown = false;
 let activeCyclePromise = null;
+let realIndexesVerified = false;
 
 const createOwnerId = () =>
     `${os.hostname()}:${process.pid}:${randomBytes(6).toString("hex")}`;
@@ -42,30 +75,58 @@ const execLean = (queryOrValue) =>
         ? queryOrValue.lean()
         : queryOrValue;
 
-const resolveWorkerDeps = (deps = {}) => ({
-    IssueModel: deps.IssueModel || Issue,
-    IssueEscalationModel: deps.IssueEscalationModel || IssueEscalation,
-    EscalationRuleModel: deps.EscalationRuleModel || EscalationRule,
-    EscalationAttemptModel: deps.EscalationAttemptModel || EscalationAttempt,
-    WorkerLockModel: deps.WorkerLockModel || WorkerLock,
-    NotificationModel: deps.NotificationModel || Notification,
-    UserModel: deps.UserModel || User,
-    sendEmailFn: deps.sendEmailFn || sendEmail,
-    lookupRepresentativesFn: deps.lookupRepresentativesFn || lookupRepresentativesForPoint,
-    nowFn: deps.nowFn || (() => new Date()),
-    attemptLeaseMs: deps.attemptLeaseMs ?? ATTEMPT_LEASE_MS,
-    retryBaseMs: deps.retryBaseMs ?? DEFAULT_RETRY_BASE_MS,
-    ownerId: deps.ownerId,
-});
+const resolveWorkerDeps = (deps = {}) => {
+    const lockLeaseMs = deps.lockLeaseMs ?? LOCK_LEASE_MS;
+    const attemptLeaseMs = deps.attemptLeaseMs ?? ATTEMPT_LEASE_MS;
+    const minLeaseMs = Math.min(lockLeaseMs, attemptLeaseMs);
+    return {
+        IssueModel: deps.IssueModel || Issue,
+        IssueEscalationModel: deps.IssueEscalationModel || IssueEscalation,
+        EscalationRuleModel: deps.EscalationRuleModel || EscalationRule,
+        EscalationAttemptModel: deps.EscalationAttemptModel || EscalationAttempt,
+        WorkerLockModel: deps.WorkerLockModel || WorkerLock,
+        NotificationModel: deps.NotificationModel || Notification,
+        UserModel: deps.UserModel || User,
+        sendEmailFn: deps.sendEmailFn || sendEmail,
+        lookupRepresentativesFn: deps.lookupRepresentativesFn || lookupRepresentativesForPoint,
+        nowFn: deps.nowFn || (() => new Date()),
+        lockLeaseMs,
+        attemptLeaseMs,
+        heartbeatIntervalMs:
+            deps.heartbeatIntervalMs ?? Math.max(1000, Math.floor(minLeaseMs / 3)),
+        sendTimeoutMs: deps.sendTimeoutMs ?? DEFAULT_SEND_TIMEOUT_MS,
+        retryBaseMs: deps.retryBaseMs ?? DEFAULT_RETRY_BASE_MS,
+        shouldStopFn: deps.shouldStopFn || (() => false),
+        ownerId: deps.ownerId,
+    };
+};
 
 const computeRetryDelayMs = (attemptCount, retryBaseMs) => {
     const exponent = Math.min(Math.max((attemptCount || 1) - 1, 0), 4);
     return Math.min(MAX_RETRY_BACKOFF_MS, retryBaseMs * 2 ** exponent);
 };
 
-const acquireWorkerLock = async (ownerId, WorkerLockModel = WorkerLock) => {
-    const now = new Date();
-    const leaseUntil = new Date(now.getTime() + LOCK_LEASE_MS);
+const countConsecutiveFailuresForLevel = (history = [], level) => {
+    let count = 0;
+    for (let i = history.length - 1; i >= 0; i -= 1) {
+        const entry = history[i];
+        if (entry?.level === level && entry?.notificationStatus === "failed") {
+            count += 1;
+        } else if (entry?.level === level) {
+            break;
+        }
+    }
+    return count;
+};
+
+const acquireWorkerLock = async (
+    ownerId,
+    WorkerLockModel = WorkerLock,
+    nowFn = () => new Date(),
+    lockLeaseMs = LOCK_LEASE_MS
+) => {
+    const now = nowFn();
+    const leaseUntil = new Date(now.getTime() + lockLeaseMs);
 
     try {
         const lock = await WorkerLockModel.findOneAndUpdate(
@@ -81,7 +142,7 @@ const acquireWorkerLock = async (ownerId, WorkerLockModel = WorkerLock) => {
                 },
                 $setOnInsert: { name: LOCK_NAME },
             },
-            { upsert: true, new: true, runValidators: true }
+            { upsert: true, returnDocument: "after", runValidators: true }
         );
 
         return lock?.ownerId === ownerId;
@@ -93,21 +154,89 @@ const acquireWorkerLock = async (ownerId, WorkerLockModel = WorkerLock) => {
     }
 };
 
-const renewWorkerLock = async (ownerId, WorkerLockModel = WorkerLock) => {
-    const leaseUntil = new Date(Date.now() + LOCK_LEASE_MS);
+const renewWorkerLock = async (
+    ownerId,
+    WorkerLockModel = WorkerLock,
+    nowFn = () => new Date(),
+    lockLeaseMs = LOCK_LEASE_MS
+) => {
+    const now = nowFn();
+    const leaseUntil = new Date(now.getTime() + lockLeaseMs);
     const result = await WorkerLockModel.updateOne(
-        { name: LOCK_NAME, ownerId },
+        {
+            name: LOCK_NAME,
+            ownerId,
+            $or: [{ lockedUntil: null }, { lockedUntil: { $gt: now } }],
+        },
         { $set: { lockedUntil: leaseUntil, expiresAt: leaseUntil } }
     );
     return result.matchedCount > 0;
 };
 
-const releaseWorkerLock = async (ownerId, WorkerLockModel = WorkerLock) => {
+const releaseWorkerLock = async (
+    ownerId,
+    WorkerLockModel = WorkerLock,
+    { lockLost = false } = {}
+) => {
+    if (lockLost) {
+        console.warn(
+            `[EscalationWorker] Skipping lock release for owner ${ownerId} because lock ownership was already lost.`
+        );
+        return false;
+    }
     try {
-        await WorkerLockModel.deleteOne({ name: LOCK_NAME, ownerId });
+        const res = await WorkerLockModel.deleteOne({ name: LOCK_NAME, ownerId });
+        return res?.deletedCount > 0;
     } catch (error) {
         console.error("[EscalationWorker] Failed to release distributed lock:", error);
+        return false;
     }
+};
+
+const startLeaseHeartbeat = ({
+    intervalMs,
+    onTick,
+    onLost,
+}) => {
+    if (!Number.isFinite(intervalMs) || intervalMs <= 0) {
+        return { stop: () => {} };
+    }
+
+    let stopped = false;
+    let ticking = false;
+
+    const timer = setInterval(async () => {
+        if (stopped || ticking) {
+            return;
+        }
+        ticking = true;
+        try {
+            const ok = await onTick();
+            if (!ok && !stopped) {
+                stopped = true;
+                clearInterval(timer);
+                onLost?.();
+            }
+        } catch (error) {
+            console.error("[EscalationWorker] Lease heartbeat renewal error:", error);
+            if (!stopped) {
+                stopped = true;
+                clearInterval(timer);
+                onLost?.();
+            }
+        } finally {
+            ticking = false;
+        }
+    }, intervalMs);
+
+    timer.unref?.();
+
+    return {
+        stop: () => {
+            stopped = true;
+            clearInterval(timer);
+        },
+    };
 };
 
 const reconcileResolvedEscalation = async (
@@ -124,10 +253,12 @@ const reconcileResolvedEscalation = async (
             $set: {
                 escalationStatus: "resolved",
                 nextEscalationAt: null,
+                nextRetryAt: null,
+                manualReconciliationRequired: false,
                 resolvedAt: now,
             },
         },
-        { new: true, runValidators: true }
+        { returnDocument: "after", runValidators: true }
     );
 
 const cancelOrphanedEscalation = async (
@@ -143,9 +274,11 @@ const cancelOrphanedEscalation = async (
             $set: {
                 escalationStatus: "cancelled",
                 nextEscalationAt: null,
+                nextRetryAt: null,
+                manualReconciliationRequired: false,
             },
         },
-        { new: true, runValidators: true }
+        { returnDocument: "after", runValidators: true }
     );
 
 const markEscalationExhausted = async (
@@ -163,9 +296,11 @@ const markEscalationExhausted = async (
             $set: {
                 escalationStatus: "exhausted",
                 nextEscalationAt: null,
+                nextRetryAt: null,
+                manualReconciliationRequired: false,
             },
         },
-        { new: true, runValidators: true }
+        { returnDocument: "after", runValidators: true }
     );
 
 const recordEscalationOutcome = async (
@@ -176,6 +311,8 @@ const recordEscalationOutcome = async (
         representativeId = null,
         reason,
         notificationStatus = "failed",
+        nextRetryAt,
+        manualReconciliationRequired,
         now = new Date(),
     },
     IssueEscalationModel = IssueEscalation
@@ -195,10 +332,18 @@ const recordEscalationOutcome = async (
         lastHistory.notificationStatus === notificationStatus &&
         lastHistory.reason === safeReason;
 
-    const update = {
+    const setFields = {
         ...(nextStatus !== escalation.escalationStatus && {
-            $set: { escalationStatus: nextStatus },
+            escalationStatus: nextStatus,
         }),
+        ...(nextRetryAt !== undefined && { nextRetryAt }),
+        ...(manualReconciliationRequired !== undefined && {
+            manualReconciliationRequired,
+        }),
+    };
+
+    const update = {
+        ...(Object.keys(setFields).length > 0 && { $set: setFields }),
         ...(!isDuplicateEntry && {
             $push: {
                 history: {
@@ -224,7 +369,7 @@ const recordEscalationOutcome = async (
             currentLevel: escalation.currentLevel,
         },
         update,
-        { new: true, runValidators: true }
+        { returnDocument: "after", runValidators: true }
     );
 };
 
@@ -311,6 +456,69 @@ const sendInAppEscalationNotifications = async (
     }
 };
 
+const sendEscalationEmailWithTimeout = async ({
+    sendEmailFn,
+    payload,
+    sendTimeoutMs,
+    abortController,
+}) => {
+    let timer;
+    let timedOut = false;
+
+    const createTimeoutError = () => {
+        const err = new Error(`Gmail request timed out after ${sendTimeoutMs}ms`);
+        err.code = "gmail_request_timeout";
+        err.name = "TimeoutError";
+        err.deliveryOutcomeUnknown = true;
+        return err;
+    };
+
+    try {
+        const sendPromise = Promise.resolve().then(() =>
+            sendEmailFn({
+                ...payload,
+                timeoutMs: sendTimeoutMs,
+                signal: abortController.signal,
+            })
+        );
+
+        if (!Number.isFinite(sendTimeoutMs) || sendTimeoutMs <= 0) {
+            return await sendPromise;
+        }
+
+        const timeoutPromise = new Promise((_, reject) => {
+            timer = setTimeout(() => {
+                timedOut = true;
+                const timeoutError = createTimeoutError();
+                // Trigger real transport abort when supported; caller treats any timeout as delivery_unknown
+                abortController.abort(timeoutError);
+                reject(timeoutError);
+            }, sendTimeoutMs);
+        });
+
+        // Prevent unhandled late rejection if transport rejects after timeout fired
+        sendPromise.catch(() => {});
+
+        return await Promise.race([sendPromise, timeoutPromise]);
+    } catch (error) {
+        if (timedOut || abortController.signal.aborted) {
+            if (error?.deliveryOutcomeUnknown !== true) {
+                const uncertainError = new Error(
+                    error?.message || "Escalation email aborted or timed out"
+                );
+                uncertainError.code = error?.code || "gmail_request_timeout";
+                uncertainError.deliveryOutcomeUnknown = true;
+                throw uncertainError;
+            }
+        }
+        throw error;
+    } finally {
+        if (timer) {
+            clearTimeout(timer);
+        }
+    }
+};
+
 const reconcileStaleSendingAttempt = async (
     attempt,
     escalation,
@@ -322,6 +530,7 @@ const reconcileStaleSendingAttempt = async (
         {
             _id: attempt._id,
             status: "sending",
+            ownerId: attempt.ownerId ?? null,
             $or: [{ leaseExpiresAt: null }, { leaseExpiresAt: { $lte: now } }],
         },
         {
@@ -334,7 +543,7 @@ const reconcileStaleSendingAttempt = async (
                     "Previous worker stopped or lease expired while Gmail send was in flight; manual reconciliation required.",
             },
         },
-        { new: true, runValidators: true }
+        { returnDocument: "after", runValidators: true }
     );
 
     if (!reconciled) {
@@ -350,6 +559,8 @@ const reconcileStaleSendingAttempt = async (
             reason:
                 "Worker stopped while escalation email was in flight (delivery_unknown); manual reconciliation required before retrying.",
             notificationStatus: "pending",
+            nextRetryAt: null,
+            manualReconciliationRequired: true,
             now,
         },
         IssueEscalationModel
@@ -361,64 +572,143 @@ const reconcileStaleSendingAttempt = async (
     return { outcome: "reconciled_stale_sending_as_delivery_unknown" };
 };
 
-const reconcileSentAttempt = async (
+export const reconcileSentAttempt = async (
     { escalation, issue, rule, nextLevel, sentAttempt, representativeName, now },
-    deps
+    customDeps = {}
 ) => {
+    const deps = resolveWorkerDeps(customDeps);
     const {
+        IssueModel,
         IssueEscalationModel,
+        EscalationRuleModel,
         EscalationAttemptModel,
         NotificationModel,
         UserModel,
     } = deps;
+    const effectiveNow = now || deps.nowFn();
+    const escalationId = escalation?._id || sentAttempt?.escalationId;
+
+    if (!sentAttempt || !escalationId) {
+        return { outcome: "skipped_missing_reconciliation_context" };
+    }
+
+    const latestEscalation = await execLean(
+        IssueEscalationModel.findById(escalationId)
+    );
+    if (!latestEscalation) {
+        await EscalationAttemptModel.updateOne(
+            { _id: sentAttempt._id, escalationCommitted: false },
+            { $set: { escalationCommitted: true, committedAt: effectiveNow } }
+        );
+        return { outcome: "skipped_missing_escalation" };
+    }
+
+    const latestIssue = await execLean(
+        IssueModel.findById(latestEscalation.issueId)
+    );
+    if (!latestIssue) {
+        await cancelOrphanedEscalation(latestEscalation._id, IssueEscalationModel);
+        await EscalationAttemptModel.updateOne(
+            { _id: sentAttempt._id, escalationCommitted: false },
+            { $set: { escalationCommitted: true, committedAt: effectiveNow } }
+        );
+        console.warn(
+            `[EscalationWorker] Cancelled orphaned escalation ${latestEscalation._id} during reconciliation; issue ${latestEscalation.issueId} not found.`
+        );
+        return { outcome: "cancelled_missing_issue" };
+    }
+
+    if (latestIssue.status === "Resolved") {
+        await reconcileResolvedEscalation(
+            latestEscalation._id,
+            effectiveNow,
+            IssueEscalationModel
+        );
+        await EscalationAttemptModel.updateOne(
+            { _id: sentAttempt._id, escalationCommitted: false },
+            { $set: { escalationCommitted: true, committedAt: effectiveNow } }
+        );
+        return { outcome: "reconciled_resolved" };
+    }
 
     if (
-        escalation.currentLevel >= sentAttempt.level ||
-        !ACTIVE_ESCALATION_STATUSES.includes(escalation.escalationStatus)
+        !ACTIVE_ESCALATION_STATUSES.includes(latestEscalation.escalationStatus) ||
+        latestEscalation.currentLevel >= sentAttempt.level
     ) {
         await EscalationAttemptModel.updateOne(
             { _id: sentAttempt._id, escalationCommitted: false },
-            { $set: { escalationCommitted: true, committedAt: now } }
+            { $set: { escalationCommitted: true, committedAt: effectiveNow } }
         );
         return { outcome: "skipped_already_sent" };
     }
 
+    const latestRule =
+        rule && String(rule._id) === String(latestEscalation.ruleId)
+            ? rule
+            : await execLean(EscalationRuleModel.findById(latestEscalation.ruleId));
+
+    if (!latestRule) {
+        console.error(
+            `[EscalationWorker] Cannot reconcile sent attempt ${sentAttempt._id}: escalation rule ${latestEscalation.ruleId} not found.`
+        );
+        return { outcome: "sent_commit_pending_reconciliation" };
+    }
+
+    const effectiveNextLevel =
+        nextLevel && nextLevel.level === sentAttempt.level
+            ? nextLevel
+            : getNextEscalationLevel({
+                escalationLevels: latestRule.escalationLevels,
+                currentLevel: latestEscalation.currentLevel,
+            });
+
+    if (!effectiveNextLevel || effectiveNextLevel.level !== sentAttempt.level) {
+        console.warn(
+            `[EscalationWorker] Skipping stale sent attempt ${sentAttempt._id}: level ${sentAttempt.level} no longer matches next eligible level for issue ${latestIssue._id}.`
+        );
+        return { outcome: "skipped_stale_level_mismatch" };
+    }
+
     const followingEscalationAt = calculateNextEscalationAt({
-        createdAt: issue.createdAt,
-        escalationLevels: rule.escalationLevels,
-        currentLevel: nextLevel.level,
+        createdAt: latestIssue.createdAt,
+        escalationLevels: latestRule.escalationLevels,
+        currentLevel: sentAttempt.level,
     });
 
-    const sentTimestamp = sentAttempt.sentAt ? new Date(sentAttempt.sentAt) : now;
+    const sentTimestamp = sentAttempt.sentAt ? new Date(sentAttempt.sentAt) : effectiveNow;
     const officeType = sentAttempt.officeType || null;
-    const reason = `Auto-escalated to Level ${nextLevel.level} (${officeType || "Representative"}) after ${nextLevel.afterHours}h SLA threshold`;
+    const reason = `Auto-escalated to Level ${sentAttempt.level} (${officeType || "Representative"}) after ${effectiveNextLevel.afterHours}h SLA threshold`;
 
-    const hasSentHistory = escalation.history?.some(
+    const hasSentHistory = latestEscalation.history?.some(
         (entry) =>
-            entry.level === nextLevel.level &&
+            entry.level === sentAttempt.level &&
             entry.notificationStatus === "sent"
     );
+
+    const nextStatus = followingEscalationAt === null ? "exhausted" : "escalated";
 
     let updatedEscalation;
     try {
         updatedEscalation = await IssueEscalationModel.findOneAndUpdate(
             {
-                _id: escalation._id,
+                _id: latestEscalation._id,
                 escalationStatus: { $in: ACTIVE_ESCALATION_STATUSES },
-                currentLevel: escalation.currentLevel,
+                currentLevel: { $lt: sentAttempt.level },
             },
             {
                 $set: {
-                    currentLevel: nextLevel.level,
+                    currentLevel: sentAttempt.level,
                     assignedRepresentative: sentAttempt.representativeId,
-                    escalationStatus: "escalated",
+                    escalationStatus: nextStatus,
                     lastEscalatedAt: sentTimestamp,
                     nextEscalationAt: followingEscalationAt,
+                    nextRetryAt: null,
+                    manualReconciliationRequired: false,
                 },
                 ...(!hasSentHistory && {
                     $push: {
                         history: {
-                            level: nextLevel.level,
+                            level: sentAttempt.level,
                             officeType,
                             representativeId: sentAttempt.representativeId,
                             escalatedAt: sentTimestamp,
@@ -428,39 +718,88 @@ const reconcileSentAttempt = async (
                     },
                 }),
             },
-            { new: true, runValidators: true }
+            { returnDocument: "after", runValidators: true }
         );
     } catch (error) {
         console.error(
-            `[EscalationWorker] Email attempt ${sentAttempt._id} already sent for issue ${issue._id}, but committing IssueEscalation ${escalation._id} failed; preserved sent attempt for reconciliation:`,
+            `[EscalationWorker] Email attempt ${sentAttempt._id} already sent for issue ${latestIssue._id}, but committing IssueEscalation ${latestEscalation._id} failed; preserved sent attempt for reconciliation:`,
             error
+        );
+        return { outcome: "sent_commit_pending_reconciliation" };
+    }
+
+    if (!updatedEscalation) {
+        const [afterEscalation, afterIssue] = await Promise.all([
+            execLean(IssueEscalationModel.findById(latestEscalation._id)),
+            execLean(IssueModel.findById(latestEscalation.issueId)),
+        ]);
+
+        if (!afterIssue) {
+            if (afterEscalation) {
+                await cancelOrphanedEscalation(afterEscalation._id, IssueEscalationModel);
+            }
+            await EscalationAttemptModel.updateOne(
+                { _id: sentAttempt._id, escalationCommitted: false },
+                { $set: { escalationCommitted: true, committedAt: effectiveNow } }
+            );
+            return { outcome: "cancelled_missing_issue" };
+        }
+
+        if (afterIssue.status === "Resolved") {
+            if (afterEscalation) {
+                await reconcileResolvedEscalation(
+                    afterEscalation._id,
+                    effectiveNow,
+                    IssueEscalationModel
+                );
+            }
+            await EscalationAttemptModel.updateOne(
+                { _id: sentAttempt._id, escalationCommitted: false },
+                { $set: { escalationCommitted: true, committedAt: effectiveNow } }
+            );
+            return { outcome: "reconciled_resolved" };
+        }
+
+        if (
+            !afterEscalation ||
+            !ACTIVE_ESCALATION_STATUSES.includes(afterEscalation.escalationStatus) ||
+            afterEscalation.currentLevel >= sentAttempt.level
+        ) {
+            await EscalationAttemptModel.updateOne(
+                { _id: sentAttempt._id, escalationCommitted: false },
+                { $set: { escalationCommitted: true, committedAt: effectiveNow } }
+            );
+            console.warn(
+                `[EscalationWorker] Concurrent state change superseded sent attempt ${sentAttempt._id} for issue ${afterIssue._id}.`
+            );
+            return { outcome: "skipped_concurrent_commit" };
+        }
+
+        console.warn(
+            `[EscalationWorker] Reconciliation for sent attempt ${sentAttempt._id} did not commit cleanly; will retry reconciliation.`
         );
         return { outcome: "sent_commit_pending_reconciliation" };
     }
 
     await EscalationAttemptModel.updateOne(
         { _id: sentAttempt._id, escalationCommitted: false },
-        { $set: { escalationCommitted: true, committedAt: now } }
+        { $set: { escalationCommitted: true, committedAt: effectiveNow } }
     );
-
-    if (!updatedEscalation) {
-        console.warn(
-            `[EscalationWorker] State changed concurrently before committing sent attempt ${sentAttempt._id} for issue ${issue._id}.`
-        );
-        return { outcome: "skipped_concurrent_commit" };
-    }
 
     await sendInAppEscalationNotifications(
         {
-            issue,
-            targetLevel: nextLevel,
+            issue: latestIssue,
+            targetLevel: effectiveNextLevel,
             representativeName: representativeName || officeType || "Representative",
             officeType: officeType || "Representative",
         },
         { NotificationModel, UserModel }
     );
 
-    return { outcome: "escalated", level: nextLevel.level };
+    return {
+        outcome: nextStatus,
+        level: sentAttempt.level,
+    };
 };
 
 const inspectExistingAttempt = async (
@@ -495,6 +834,8 @@ const inspectExistingAttempt = async (
                 reason:
                     "Escalation email outcome is delivery_unknown; automatic retries halted pending manual reconciliation.",
                 notificationStatus: "pending",
+                nextRetryAt: null,
+                manualReconciliationRequired: true,
                 now,
             },
             IssueEscalationModel
@@ -534,6 +875,19 @@ const inspectExistingAttempt = async (
         existing.nextRetryAt &&
         new Date(existing.nextRetryAt) > now
     ) {
+        await recordEscalationOutcome(
+            escalation,
+            {
+                level: nextLevel.level,
+                officeType: existing.officeType || null,
+                representativeId: existing.representativeId || null,
+                reason: `Escalation notification delivery failed (${existing.errorCode || "email_error"})`,
+                notificationStatus: "failed",
+                nextRetryAt: new Date(existing.nextRetryAt),
+                now,
+            },
+            IssueEscalationModel
+        );
         return { action: "done", result: { outcome: "skipped_retry_backoff" } };
     }
 
@@ -541,11 +895,12 @@ const inspectExistingAttempt = async (
 };
 
 const reserveEscalationAttempt = async (
-    { escalation, issue, rule, nextLevel, selected, ownerId, now },
+    { escalation, issue, rule, nextLevel, selected, ownerId },
     deps
 ) => {
-    const { EscalationAttemptModel, attemptLeaseMs } = deps;
-    const leaseExpiresAt = new Date(now.getTime() + attemptLeaseMs);
+    const { EscalationAttemptModel, attemptLeaseMs, nowFn } = deps;
+    const reserveNow = nowFn();
+    const leaseExpiresAt = new Date(reserveNow.getTime() + attemptLeaseMs);
 
     try {
         const created = await EscalationAttemptModel.create({
@@ -558,7 +913,7 @@ const reserveEscalationAttempt = async (
             status: "reserved",
             ownerId,
             leaseExpiresAt,
-            reservedAt: now,
+            reservedAt: reserveNow,
             attemptCount: 1,
             escalationCommitted: false,
         });
@@ -580,9 +935,10 @@ const reserveEscalationAttempt = async (
         return { action: "done", result: { outcome: "skipped_attempt_contention" } };
     }
 
+    const inspectNow = nowFn();
     const inspection = await inspectExistingAttempt(
         existing,
-        { escalation, issue, rule, nextLevel, now },
+        { escalation, issue, rule, nextLevel, now: inspectNow },
         deps
     );
     if (inspection.action === "done") {
@@ -590,24 +946,27 @@ const reserveEscalationAttempt = async (
     }
 
     if (existing.status === "reserved") {
+        const reclaimNow = nowFn();
+        const reclaimedLeaseUntil = new Date(reclaimNow.getTime() + attemptLeaseMs);
         const reclaimed = await EscalationAttemptModel.findOneAndUpdate(
             {
                 _id: existing._id,
                 status: "reserved",
-                $or: [{ leaseExpiresAt: null }, { leaseExpiresAt: { $lte: now } }],
+                ownerId: existing.ownerId ?? null,
+                $or: [{ leaseExpiresAt: null }, { leaseExpiresAt: { $lte: reclaimNow } }],
             },
             {
                 $set: {
                     ownerId,
-                    leaseExpiresAt,
-                    reservedAt: now,
+                    leaseExpiresAt: reclaimedLeaseUntil,
+                    reservedAt: reclaimNow,
                     officeType: selected.representative.officeType,
                     representativeId: selected.representative.id,
                     recipientEmail: selected.email,
                 },
                 $inc: { attemptCount: 1 },
             },
-            { new: true, runValidators: true }
+            { returnDocument: "after", runValidators: true }
         );
         if (!reclaimed) {
             return { action: "done", result: { outcome: "skipped_attempt_contention" } };
@@ -616,18 +975,21 @@ const reserveEscalationAttempt = async (
     }
 
     if (existing.status === "failed") {
+        const retryNow = nowFn();
+        const retryLeaseUntil = new Date(retryNow.getTime() + attemptLeaseMs);
         const reclaimed = await EscalationAttemptModel.findOneAndUpdate(
             {
                 _id: existing._id,
                 status: "failed",
-                $or: [{ nextRetryAt: null }, { nextRetryAt: { $lte: now } }],
+                ownerId: existing.ownerId ?? null,
+                $or: [{ nextRetryAt: null }, { nextRetryAt: { $lte: retryNow } }],
             },
             {
                 $set: {
                     status: "reserved",
                     ownerId,
-                    leaseExpiresAt,
-                    reservedAt: now,
+                    leaseExpiresAt: retryLeaseUntil,
+                    reservedAt: retryNow,
                     officeType: selected.representative.officeType,
                     representativeId: selected.representative.id,
                     recipientEmail: selected.email,
@@ -636,7 +998,7 @@ const reserveEscalationAttempt = async (
                 },
                 $inc: { attemptCount: 1 },
             },
-            { new: true, runValidators: true }
+            { returnDocument: "after", runValidators: true }
         );
         if (!reclaimed) {
             return { action: "done", result: { outcome: "skipped_attempt_contention" } };
@@ -661,7 +1023,10 @@ export const processEscalationRecord = async (
         sendEmailFn,
         lookupRepresentativesFn,
         attemptLeaseMs,
+        heartbeatIntervalMs,
+        sendTimeoutMs,
         retryBaseMs,
+        shouldStopFn,
     } = deps;
     const now = nowArg || deps.nowFn();
     const ownerId = deps.ownerId || createOwnerId();
@@ -669,10 +1034,15 @@ export const processEscalationRecord = async (
     if (
         !escalation ||
         !ACTIVE_ESCALATION_STATUSES.includes(escalation.escalationStatus) ||
+        escalation.manualReconciliationRequired === true ||
         !escalation.nextEscalationAt ||
         new Date(escalation.nextEscalationAt) > now
     ) {
         return { outcome: "skipped_ineligible" };
+    }
+
+    if (escalation.nextRetryAt && new Date(escalation.nextRetryAt) > now) {
+        return { outcome: "skipped_retry_backoff" };
     }
 
     const issue = await execLean(IssueModel.findById(escalation.issueId));
@@ -728,7 +1098,6 @@ export const processEscalationRecord = async (
         return { outcome: "exhausted" };
     }
 
-    // Reconcile durable attempts that already completed, stalled mid-send, or are in backoff
     const preExistingAttempt = await execLean(
         EscalationAttemptModel.findOne({
             escalationId: escalation._id,
@@ -744,6 +1113,16 @@ export const processEscalationRecord = async (
         return preCheck.result;
     }
 
+    const priorFailuresForLevel = countConsecutiveFailuresForLevel(
+        escalation.history,
+        nextLevel.level
+    );
+    const preSendRetryAt = () =>
+        new Date(
+            deps.nowFn().getTime() +
+                computeRetryDelayMs(priorFailuresForLevel + 1, retryBaseMs)
+        );
+
     const targetOfficeTypes = Array.isArray(nextLevel.targetOfficeTypes)
         ? nextLevel.targetOfficeTypes
         : [];
@@ -756,7 +1135,8 @@ export const processEscalationRecord = async (
                 level: nextLevel.level,
                 reason,
                 notificationStatus: "failed",
-                now,
+                nextRetryAt: preSendRetryAt(),
+                now: deps.nowFn(),
             },
             IssueEscalationModel
         );
@@ -778,7 +1158,8 @@ export const processEscalationRecord = async (
                 officeType: targetOfficeTypes[0] || null,
                 reason,
                 notificationStatus: "failed",
-                now,
+                nextRetryAt: preSendRetryAt(),
+                now: deps.nowFn(),
             },
             IssueEscalationModel
         );
@@ -802,7 +1183,8 @@ export const processEscalationRecord = async (
                 officeType: targetOfficeTypes[0] || null,
                 reason,
                 notificationStatus: "failed",
-                now,
+                nextRetryAt: preSendRetryAt(),
+                now: deps.nowFn(),
             },
             IssueEscalationModel
         );
@@ -820,12 +1202,17 @@ export const processEscalationRecord = async (
                 officeType: targetOfficeTypes[0] || null,
                 reason,
                 notificationStatus: "failed",
-                now,
+                nextRetryAt: preSendRetryAt(),
+                now: deps.nowFn(),
             },
             IssueEscalationModel
         );
         console.warn(`[EscalationWorker] Issue ${issue._id} (Level ${nextLevel.level}): ${reason}`);
         return { outcome: "failed_no_eligible_representative" };
+    }
+
+    if (shouldStopFn()) {
+        return { outcome: "skipped_shutting_down" };
     }
 
     // Re-verify issue & escalation state right before reserving attempt
@@ -842,14 +1229,14 @@ export const processEscalationRecord = async (
 
     if (!freshIssue || freshIssue.status === "Resolved" || !freshEscalation) {
         if (freshIssue?.status === "Resolved") {
-            await reconcileResolvedEscalation(escalation._id, now, IssueEscalationModel);
+            await reconcileResolvedEscalation(escalation._id, deps.nowFn(), IssueEscalationModel);
             return { outcome: "reconciled_resolved" };
         }
         return { outcome: "skipped_state_changed" };
     }
 
     const reservation = await reserveEscalationAttempt(
-        { escalation, issue, rule, nextLevel, selected, ownerId, now },
+        { escalation, issue, rule, nextLevel, selected, ownerId },
         deps
     );
     if (reservation.action === "done") {
@@ -857,6 +1244,15 @@ export const processEscalationRecord = async (
     }
 
     const reservedAttempt = reservation.attempt;
+
+    if (shouldStopFn()) {
+        await EscalationAttemptModel.deleteOne({
+            _id: reservedAttempt._id,
+            status: "reserved",
+            ownerId,
+        });
+        return { outcome: "skipped_shutting_down" };
+    }
 
     // Re-check issue status immediately before entering sending state
     const issueRightBeforeSend = await execLean(
@@ -869,60 +1265,112 @@ export const processEscalationRecord = async (
             ownerId,
         });
         if (issueRightBeforeSend?.status === "Resolved") {
-            await reconcileResolvedEscalation(escalation._id, now, IssueEscalationModel);
+            await reconcileResolvedEscalation(escalation._id, deps.nowFn(), IssueEscalationModel);
             return { outcome: "reconciled_resolved" };
         }
         return { outcome: "skipped_state_changed" };
     }
 
+    const sendStartNow = deps.nowFn();
     const sendingAttempt = await EscalationAttemptModel.findOneAndUpdate(
         {
             _id: reservedAttempt._id,
             status: "reserved",
             ownerId,
+            $or: [{ leaseExpiresAt: null }, { leaseExpiresAt: { $gt: sendStartNow } }],
         },
         {
             $set: {
                 status: "sending",
-                sendingStartedAt: now,
-                leaseExpiresAt: new Date(now.getTime() + attemptLeaseMs),
+                sendingStartedAt: sendStartNow,
+                leaseExpiresAt: new Date(sendStartNow.getTime() + attemptLeaseMs),
             },
         },
-        { new: true, runValidators: true }
+        { returnDocument: "after", runValidators: true }
     );
 
     if (!sendingAttempt) {
         return { outcome: "skipped_attempt_lost_ownership" };
     }
 
+    const emailAbortController = new AbortController();
+    let attemptLeaseLost = false;
+
+    const attemptHeartbeat = startLeaseHeartbeat({
+        intervalMs: heartbeatIntervalMs,
+        onTick: async () => {
+            const renewNow = deps.nowFn();
+            const renewed = await EscalationAttemptModel.findOneAndUpdate(
+                {
+                    _id: sendingAttempt._id,
+                    status: "sending",
+                    ownerId,
+                },
+                {
+                    $set: {
+                        leaseExpiresAt: new Date(renewNow.getTime() + attemptLeaseMs),
+                    },
+                },
+                { returnDocument: "after" }
+            );
+            return Boolean(renewed);
+        },
+        onLost: () => {
+            attemptLeaseLost = true;
+            const lostErr = new Error("Attempt lease ownership lost while sending");
+            lostErr.code = "attempt_lease_lost";
+            lostErr.deliveryOutcomeUnknown = true;
+            emailAbortController.abort(lostErr);
+        },
+    });
+
     let sendResult;
     try {
-        sendResult = await sendEmailFn({
-            to: selected.email,
-            subject: `[FixNear SLA Escalation - Level ${nextLevel.level}] ${issue.category} (${issue.priority})`,
-            text: [
-                `Hello ${selected.representative.name},`,
-                "",
-                `A FixNear civic complaint has breached its ${nextLevel.afterHours}-hour SLA threshold and has been automatically escalated to Level ${nextLevel.level} (${selected.representative.officeType}).`,
-                "",
-                `Title: ${issue.title}`,
-                `Category: ${issue.category}`,
-                `Priority: ${issue.priority}`,
-                `Current Status: ${issue.status}`,
-                `Location: ${issue.location}`,
-                `SLA Deadline: ${new Date(escalation.dueAt).toISOString()}`,
-                "",
-                "Please review and take necessary action via the FixNear municipal workflow.",
-            ].join("\n"),
+        sendResult = await sendEscalationEmailWithTimeout({
+            sendEmailFn,
+            sendTimeoutMs,
+            abortController: emailAbortController,
+            payload: {
+                to: selected.email,
+                subject: `[FixNear SLA Escalation - Level ${nextLevel.level}] ${issue.category} (${issue.priority})`,
+                text: [
+                    `Hello ${selected.representative.name},`,
+                    "",
+                    `A FixNear civic complaint has breached its ${nextLevel.afterHours}-hour SLA threshold and has been automatically escalated to Level ${nextLevel.level} (${selected.representative.officeType}).`,
+                    "",
+                    `Title: ${issue.title}`,
+                    `Category: ${issue.category}`,
+                    `Priority: ${issue.priority}`,
+                    `Current Status: ${issue.status}`,
+                    `Location: ${issue.location}`,
+                    `SLA Deadline: ${new Date(escalation.dueAt).toISOString()}`,
+                    "",
+                    "Please review and take necessary action via the FixNear municipal workflow.",
+                ].join("\n"),
+            },
         });
     } catch (error) {
+        attemptHeartbeat.stop();
+        const failNow = deps.nowFn();
+
+        if (attemptLeaseLost) {
+            console.error(
+                `[EscalationWorker] Lost ownership of attempt ${sendingAttempt._id} during email send; leaving foreign state untouched.`
+            );
+            return { outcome: "skipped_attempt_lost_ownership" };
+        }
+
         const outcomeUnknown = error?.deliveryOutcomeUnknown === true;
-        const safeErrorCode = String(error?.code || (outcomeUnknown ? "gmail_outcome_unknown" : "email_error")).slice(0, 100);
-        const safeErrorMessage = String(error?.message || "Escalation email delivery failed").slice(0, 500);
+        const safeErrorCode = String(
+            error?.code || (outcomeUnknown ? "gmail_outcome_unknown" : "email_error")
+        ).slice(0, 100);
+        const safeErrorMessage = String(
+            error?.message || "Escalation email delivery failed"
+        ).slice(0, 500);
 
         if (outcomeUnknown) {
-            await EscalationAttemptModel.findOneAndUpdate(
-                { _id: sendingAttempt._id, status: "sending" },
+            const unknownAttempt = await EscalationAttemptModel.findOneAndUpdate(
+                { _id: sendingAttempt._id, status: "sending", ownerId },
                 {
                     $set: {
                         status: "delivery_unknown",
@@ -930,10 +1378,15 @@ export const processEscalationRecord = async (
                         leaseExpiresAt: null,
                         errorCode: safeErrorCode,
                         errorMessage: safeErrorMessage,
+                        nextRetryAt: null,
                     },
                 },
-                { new: true, runValidators: true }
+                { returnDocument: "after", runValidators: true }
             );
+
+            if (!unknownAttempt) {
+                return { outcome: "skipped_attempt_lost_ownership" };
+            }
 
             await recordEscalationOutcome(
                 escalation,
@@ -943,7 +1396,9 @@ export const processEscalationRecord = async (
                     representativeId: selected.representative.id,
                     reason: `Escalation email outcome unknown (${safeErrorCode}); halted automatic retry pending manual reconciliation`,
                     notificationStatus: "pending",
-                    now,
+                    nextRetryAt: null,
+                    manualReconciliationRequired: true,
+                    now: failNow,
                 },
                 IssueEscalationModel
             );
@@ -959,10 +1414,10 @@ export const processEscalationRecord = async (
             sendingAttempt.attemptCount || reservedAttempt.attemptCount || 1,
             retryBaseMs
         );
-        const nextRetryAt = new Date(now.getTime() + retryDelayMs);
+        const nextRetryAt = new Date(failNow.getTime() + retryDelayMs);
 
-        await EscalationAttemptModel.findOneAndUpdate(
-            { _id: sendingAttempt._id, status: "sending" },
+        const failedAttempt = await EscalationAttemptModel.findOneAndUpdate(
+            { _id: sendingAttempt._id, status: "sending", ownerId },
             {
                 $set: {
                     status: "failed",
@@ -973,8 +1428,12 @@ export const processEscalationRecord = async (
                     nextRetryAt,
                 },
             },
-            { new: true, runValidators: true }
+            { returnDocument: "after", runValidators: true }
         );
+
+        if (!failedAttempt) {
+            return { outcome: "skipped_attempt_lost_ownership" };
+        }
 
         await recordEscalationOutcome(
             escalation,
@@ -984,7 +1443,8 @@ export const processEscalationRecord = async (
                 representativeId: selected.representative.id,
                 reason: `Escalation notification delivery failed (${safeErrorCode})`,
                 notificationStatus: "failed",
-                now,
+                nextRetryAt,
+                now: failNow,
             },
             IssueEscalationModel
         );
@@ -994,13 +1454,16 @@ export const processEscalationRecord = async (
             error
         );
         return { outcome: "failed_notification" };
+    } finally {
+        attemptHeartbeat.stop();
     }
 
     const sentAt = deps.nowFn();
     const sentAttempt = await EscalationAttemptModel.findOneAndUpdate(
         {
             _id: sendingAttempt._id,
-            status: { $in: ["sending", "delivery_unknown"] },
+            status: "sending",
+            ownerId,
         },
         {
             $set: {
@@ -1014,14 +1477,14 @@ export const processEscalationRecord = async (
                 nextRetryAt: null,
             },
         },
-        { new: true, runValidators: true }
+        { returnDocument: "after", runValidators: true }
     );
 
     if (!sentAttempt) {
         console.error(
-            `[EscalationWorker] Critical: sendEmail succeeded for issue ${issue._id}, but failed to persist sent status on attempt ${sendingAttempt._id}.`
+            `[EscalationWorker] Critical: sendEmail succeeded for issue ${issue._id}, but attempt ${sendingAttempt._id} was no longer owned/sending for owner ${ownerId}.`
         );
-        return { outcome: "sent_commit_pending_reconciliation" };
+        return { outcome: "skipped_attempt_lost_ownership" };
     }
 
     const commitResult = await reconcileSentAttempt(
@@ -1037,22 +1500,26 @@ export const processEscalationRecord = async (
         deps
     );
 
-    if (commitResult.outcome === "escalated") {
+    if (commitResult.outcome === "escalated" || commitResult.outcome === "exhausted") {
         console.info(
-            `[EscalationWorker] Escalated issue ${issue._id} to Level ${nextLevel.level} (${selected.representative.officeType}: ${selected.representative.id}).`
+            `[EscalationWorker] Escalated issue ${issue._id} to Level ${nextLevel.level} (${selected.representative.officeType}: ${selected.representative.id})${commitResult.outcome === "exhausted" ? " [final level exhausted]" : ""}.`
         );
     }
 
     return commitResult;
 };
 
-const reconcilePendingSentAttempts = async (deps) => {
+const reconcilePendingSentAttempts = async (deps, lockState = { lost: false }) => {
     const {
         IssueModel,
         IssueEscalationModel,
         EscalationRuleModel,
         EscalationAttemptModel,
+        WorkerLockModel,
+        lockLeaseMs,
         nowFn,
+        shouldStopFn,
+        ownerId,
     } = deps;
 
     const pendingAttempts = await execLean(
@@ -1063,9 +1530,22 @@ const reconcilePendingSentAttempts = async (deps) => {
     );
 
     for (const attempt of pendingAttempts || []) {
-        if (isShuttingDown) {
+        if (shouldStopFn() || lockState.lost) {
             break;
         }
+
+        const stillLocked = await renewWorkerLock(
+            ownerId,
+            WorkerLockModel,
+            nowFn,
+            lockLeaseMs
+        );
+        if (!stillLocked) {
+            lockState.lost = true;
+            console.warn("[EscalationWorker] Lost distributed lock during sent-attempt reconciliation; stopping safely.");
+            break;
+        }
+
         const now = nowFn();
         try {
             const escalation = await execLean(
@@ -1136,6 +1616,241 @@ const reconcilePendingSentAttempts = async (deps) => {
     }
 };
 
+const formatIndexKeys = (keys) =>
+    `{ ${keys.map(([field, dir]) => `${field}: ${dir}`).join(", ")} }`;
+
+const hasExactIndex = (indexes, expectedKeys, requireUnique = true) => {
+    if (!Array.isArray(indexes)) {
+        return false;
+    }
+    return indexes.some((indexSpec) => {
+        if ((requireUnique && indexSpec?.unique !== true) || !indexSpec?.key || typeof indexSpec.key !== "object") {
+            return false;
+        }
+        const keyEntries = Object.entries(indexSpec.key);
+        if (keyEntries.length !== expectedKeys.length) {
+            return false;
+        }
+        return expectedKeys.every(
+            ([field, dir], idx) => keyEntries[idx][0] === field && keyEntries[idx][1] === dir
+        );
+    });
+};
+
+const hasExactUniqueIndex = (indexes, expectedKeys) => hasExactIndex(indexes, expectedKeys, true);
+
+const isAutoIndexDisabled = (Model, mongooseInstance = mongoose) =>
+    Model?.schema?.options?.autoIndex === false ||
+    Model?.db?.config?.autoIndex === false ||
+    mongooseInstance?.connection?.config?.autoIndex === false ||
+    mongooseInstance?.get?.("autoIndex") === false;
+
+const readCollectionIndexes = async (Model) => {
+    if (!Model?.collection || typeof Model.collection.indexes !== "function") {
+        throw new Error(
+            `[EscalationWorker] Collection index inspection is unavailable for ${Model?.modelName || "model"}.`
+        );
+    }
+    try {
+        return await Model.collection.indexes();
+    } catch (error) {
+        if (error?.code === 26 || error?.codeName === "NamespaceNotFound") {
+            return [];
+        }
+        throw error;
+    }
+};
+
+export const ensureEscalationWorkerIndexes = async (customDeps = {}) => {
+    const deps = resolveWorkerDeps(customDeps);
+    const mongooseInstance = customDeps.mongooseInstance || mongoose;
+    const usingCustomModels = Boolean(
+        customDeps.EscalationAttemptModel ||
+        customDeps.WorkerLockModel ||
+        customDeps.IssueEscalationModel
+    );
+
+    if (!usingCustomModels && mongooseInstance.connection.readyState !== 1) {
+        throw new Error(
+            "[EscalationWorker] Cannot initialize or verify MongoDB indexes before database connection is ready."
+        );
+    }
+
+    const verifiedIndexes = {};
+    const createdModels = new Set();
+
+    for (const spec of REQUIRED_WORKER_INDEXES) {
+        const Model = deps[spec.modelKey];
+        if (!Model) {
+            throw new Error(`[EscalationWorker] Missing required model: ${spec.label}`);
+        }
+
+        const indexLabel = spec.unique ? "unique index" : "index";
+        let indexes = verifiedIndexes[spec.label] || (await readCollectionIndexes(Model));
+        let verified = hasExactIndex(indexes, spec.keys, spec.unique);
+
+        if (!verified) {
+            if (isAutoIndexDisabled(Model, mongooseInstance)) {
+                throw new Error(
+                    `[EscalationWorker] Required ${indexLabel} ${formatIndexKeys(spec.keys)} on ${spec.label} is missing and autoIndex is disabled. Build indexes before starting the worker.`
+                );
+            }
+
+            if (!createdModels.has(spec.modelKey)) {
+                if (typeof Model.createIndexes !== "function") {
+                    throw new Error(
+                        `[EscalationWorker] Cannot create required ${indexLabel} ${formatIndexKeys(spec.keys)} on ${spec.label}: createIndexes() is unavailable.`
+                    );
+                }
+
+                await Model.createIndexes();
+                createdModels.add(spec.modelKey);
+                indexes = await readCollectionIndexes(Model);
+            }
+
+            verified = hasExactIndex(indexes, spec.keys, spec.unique);
+        }
+
+        if (!verified) {
+            throw new Error(
+                `[EscalationWorker] Required ${indexLabel} ${formatIndexKeys(spec.keys)} on ${spec.label} could not be verified via collection.indexes().`
+            );
+        }
+
+        verifiedIndexes[spec.label] = indexes;
+    }
+
+    if (!usingCustomModels) {
+        realIndexesVerified = true;
+    }
+
+    return { verified: true, indexes: verifiedIndexes };
+};
+
+const markOverdueEscalations = async (
+    deps,
+    cycleNow,
+    lockState = { lost: false },
+    { pageSize = DEFAULT_PAGE_SIZE, maxRecords = DEFAULT_MAX_RECORDS_PER_CYCLE } = {}
+) => {
+    const {
+        IssueModel,
+        IssueEscalationModel,
+        WorkerLockModel,
+        nowFn,
+        lockLeaseMs,
+        shouldStopFn,
+        ownerId,
+    } = deps;
+
+    let overdueMarked = 0;
+    let scanned = 0;
+    let cursor = null;
+
+    while (scanned < maxRecords && !shouldStopFn() && !lockState.lost) {
+        const limit = Math.min(pageSize, maxRecords - scanned);
+        const dueFilter = cursor
+            ? {
+                $or: [
+                    { dueAt: { $gt: cursor.dueAt, $lte: cycleNow } },
+                    { dueAt: cursor.dueAt, _id: { $gt: cursor._id } },
+                ],
+            }
+            : { dueAt: { $ne: null, $lte: cycleNow } };
+
+        const page = await execLean(
+            IssueEscalationModel.find({
+                escalationStatus: "active",
+                ...dueFilter,
+            })
+                .sort({ dueAt: 1, _id: 1 })
+                .limit(limit)
+        );
+
+        if (!page || page.length === 0) {
+            break;
+        }
+
+        const stillLocked = await renewWorkerLock(
+            ownerId,
+            WorkerLockModel,
+            nowFn,
+            lockLeaseMs
+        );
+        if (!stillLocked) {
+            lockState.lost = true;
+            console.warn(
+                "[EscalationWorker] Lost distributed lock during overdue sweep; stopping safely."
+            );
+            break;
+        }
+
+        scanned += page.length;
+        const issueIds = [...new Set(page.map((item) => item.issueId).filter(Boolean))];
+        const issues =
+            issueIds.length > 0
+                ? await execLean(
+                    IssueModel.find({ _id: { $in: issueIds } }).select("_id status")
+                )
+                : [];
+        const issueById = new Map((issues || []).map((doc) => [String(doc._id), doc]));
+
+        const idsToMarkOverdue = [];
+
+        for (const escalation of page) {
+            const issue = issueById.get(String(escalation.issueId));
+            if (!issue) {
+                await cancelOrphanedEscalation(escalation._id, IssueEscalationModel);
+                continue;
+            }
+            if (issue.status === "Resolved") {
+                await reconcileResolvedEscalation(
+                    escalation._id,
+                    cycleNow,
+                    IssueEscalationModel
+                );
+                continue;
+            }
+            idsToMarkOverdue.push(escalation._id);
+        }
+
+        if (idsToMarkOverdue.length > 0 && typeof IssueEscalationModel.updateMany === "function") {
+            const res = await IssueEscalationModel.updateMany(
+                {
+                    _id: { $in: idsToMarkOverdue },
+                    escalationStatus: "active",
+                    dueAt: { $ne: null, $lte: cycleNow },
+                },
+                { $set: { escalationStatus: "overdue" } }
+            );
+            overdueMarked += res?.modifiedCount ?? idsToMarkOverdue.length;
+        } else if (idsToMarkOverdue.length > 0) {
+            for (const escId of idsToMarkOverdue) {
+                const updated = await IssueEscalationModel.findOneAndUpdate(
+                    {
+                        _id: escId,
+                        escalationStatus: "active",
+                        dueAt: { $ne: null, $lte: cycleNow },
+                    },
+                    { $set: { escalationStatus: "overdue" } }
+                );
+                if (updated) {
+                    overdueMarked += 1;
+                }
+            }
+        }
+
+        const lastItem = page[page.length - 1];
+        cursor = { _id: lastItem._id, dueAt: lastItem.dueAt };
+
+        if (page.length < limit) {
+            break;
+        }
+    }
+
+    return overdueMarked;
+};
+
 export const runAutomaticEscalationCycle = async (
     {
         pageSize = DEFAULT_PAGE_SIZE,
@@ -1148,14 +1863,26 @@ export const runAutomaticEscalationCycle = async (
         IssueEscalationModel,
         WorkerLockModel,
         nowFn,
+        lockLeaseMs,
+        heartbeatIntervalMs,
+        shouldStopFn,
     } = deps;
     const skipDbReadyCheck = Boolean(customDeps.IssueEscalationModel);
 
     if (isWorkerDisabled()) {
         return { skipped: "disabled" };
     }
+    if (shouldStopFn()) {
+        return { skipped: "shutting_down" };
+    }
     if (!skipDbReadyCheck && mongoose.connection.readyState !== 1) {
         return { skipped: "db_not_connected" };
+    }
+    if (!skipDbReadyCheck && !realIndexesVerified) {
+        await ensureEscalationWorkerIndexes(customDeps);
+    }
+    if (shouldStopFn()) {
+        return { skipped: "shutting_down" };
     }
     if (!skipDbReadyCheck && isCycleRunningLocally) {
         return { skipped: "local_overlap" };
@@ -1169,40 +1896,78 @@ export const runAutomaticEscalationCycle = async (
 
     const executeCycle = async () => {
         let lockAcquired = false;
+        const lockState = { lost: false };
+        let lockHeartbeat = null;
+
         try {
-            lockAcquired = await acquireWorkerLock(ownerId, WorkerLockModel);
+            lockAcquired = await acquireWorkerLock(
+                ownerId,
+                WorkerLockModel,
+                nowFn,
+                lockLeaseMs
+            );
             if (!lockAcquired) {
                 return { skipped: "distributed_lock_held" };
             }
 
-            await reconcilePendingSentAttempts(depsWithOwner);
+            lockHeartbeat = startLeaseHeartbeat({
+                intervalMs: heartbeatIntervalMs,
+                onTick: () => renewWorkerLock(ownerId, WorkerLockModel, nowFn, lockLeaseMs),
+                onLost: () => {
+                    lockState.lost = true;
+                    console.warn(
+                        `[EscalationWorker] Heartbeat detected distributed lock loss for owner ${ownerId}.`
+                    );
+                },
+            });
+
+            await reconcilePendingSentAttempts(depsWithOwner, lockState);
 
             const cycleNow = nowFn();
-            const summary = { checked: 0, escalated: 0, exhausted: 0, failed: 0 };
+            const summary = {
+                checked: 0,
+                escalated: 0,
+                exhausted: 0,
+                failed: 0,
+                overdueMarked: 0,
+            };
+            summary.overdueMarked = await markOverdueEscalations(depsWithOwner, cycleNow, lockState, {
+                pageSize,
+                maxRecords,
+            });
             let cursor = null;
 
-            while (summary.checked < maxRecords && !isShuttingDown) {
+            while (summary.checked < maxRecords && !shouldStopFn() && !lockState.lost) {
                 const limit = Math.min(pageSize, maxRecords - summary.checked);
+                const dueFilter = cursor
+                    ? {
+                        $or: [
+                            {
+                                nextEscalationAt: {
+                                    $gt: cursor.nextEscalationAt,
+                                    $lte: cycleNow,
+                                },
+                            },
+                            {
+                                nextEscalationAt: cursor.nextEscalationAt,
+                                _id: { $gt: cursor._id },
+                            },
+                        ],
+                    }
+                    : { nextEscalationAt: { $ne: null, $lte: cycleNow } };
+
                 const query = {
                     escalationStatus: { $in: ACTIVE_ESCALATION_STATUSES },
-                    ...(cursor
-                        ? {
+                    manualReconciliationRequired: { $ne: true },
+                    $and: [
+                        dueFilter,
+                        {
                             $or: [
-                                {
-                                    nextEscalationAt: {
-                                        $gt: cursor.nextEscalationAt,
-                                        $lte: cycleNow,
-                                    },
-                                },
-                                {
-                                    nextEscalationAt: cursor.nextEscalationAt,
-                                    _id: { $gt: cursor._id },
-                                },
+                                { nextRetryAt: null },
+                                { nextRetryAt: { $lte: cycleNow } },
                             ],
-                        }
-                        : {
-                            nextEscalationAt: { $ne: null, $lte: cycleNow },
-                        }),
+                        },
+                    ],
                 };
 
                 const page = await execLean(
@@ -1216,13 +1981,22 @@ export const runAutomaticEscalationCycle = async (
                 }
 
                 for (const escalation of page) {
-                    if (isShuttingDown) {
+                    if (shouldStopFn()) {
                         console.info("[EscalationWorker] Shutdown requested; stopping cycle cleanly.");
                         return summary;
                     }
+                    if (lockState.lost) {
+                        return summary;
+                    }
 
-                    const stillLocked = await renewWorkerLock(ownerId, WorkerLockModel);
+                    const stillLocked = await renewWorkerLock(
+                        ownerId,
+                        WorkerLockModel,
+                        nowFn,
+                        lockLeaseMs
+                    );
                     if (!stillLocked) {
+                        lockState.lost = true;
                         console.warn("[EscalationWorker] Lost distributed lock mid-cycle; stopping batch safely.");
                         return summary;
                     }
@@ -1267,8 +2041,11 @@ export const runAutomaticEscalationCycle = async (
             console.error("[EscalationWorker] Cycle execution failed:", error);
             return { error: error.message };
         } finally {
+            lockHeartbeat?.stop();
             if (lockAcquired) {
-                await releaseWorkerLock(ownerId, WorkerLockModel);
+                await releaseWorkerLock(ownerId, WorkerLockModel, {
+                    lockLost: lockState.lost,
+                });
             }
             if (!skipDbReadyCheck) {
                 isCycleRunningLocally = false;
@@ -1284,34 +2061,81 @@ export const runAutomaticEscalationCycle = async (
     return promise;
 };
 
-export const startAutomaticEscalationWorker = ({
+export const startAutomaticEscalationWorker = async ({
     intervalMs = DEFAULT_INTERVAL_MS,
     runOnStart = false,
+    ...customDeps
 } = {}) => {
     if (isWorkerDisabled()) {
         console.info("[EscalationWorker] Automatic escalation worker disabled via ESCALATION_WORKER_ENABLED=false.");
         return { stop: async () => {} };
     }
 
-    isShuttingDown = false;
-    console.info(`[EscalationWorker] Started with ${intervalMs}ms check interval.`);
+    const controller = {
+        stopped: false,
+        timer: null,
+        activeCycle: null,
+        stopPromise: null,
+    };
 
-    if (runOnStart) {
-        void runAutomaticEscalationCycle();
-    }
+    await ensureEscalationWorkerIndexes(customDeps);
 
-    const timer = setInterval(() => {
-        void runAutomaticEscalationCycle();
-    }, intervalMs);
-
-    return {
-        stop: async () => {
-            isShuttingDown = true;
-            clearInterval(timer);
+    const stop = () => {
+        if (controller.stopPromise) {
+            return controller.stopPromise;
+        }
+        controller.stopped = true;
+        if (controller.timer) {
+            clearInterval(controller.timer);
+            controller.timer = null;
+        }
+        controller.stopPromise = (async () => {
+            if (controller.activeCycle) {
+                await controller.activeCycle.catch(() => {});
+            }
             if (activeCyclePromise) {
                 await activeCyclePromise.catch(() => {});
             }
             console.info("[EscalationWorker] Stopped gracefully.");
-        },
+        })();
+        return controller.stopPromise;
     };
+
+    const triggerCycle = () => {
+        if (controller.stopped) {
+            return Promise.resolve({ skipped: "shutting_down" });
+        }
+        if (controller.activeCycle) {
+            return Promise.resolve({ skipped: "local_overlap" });
+        }
+        const cyclePromise = runAutomaticEscalationCycle({
+            ...customDeps,
+            shouldStopFn: () =>
+                controller.stopped || Boolean(customDeps.shouldStopFn?.()),
+        }).finally(() => {
+            if (controller.activeCycle === cyclePromise) {
+                controller.activeCycle = null;
+            }
+        });
+        controller.activeCycle = cyclePromise;
+        return cyclePromise;
+    };
+
+    if (controller.stopped) {
+        return { stop };
+    }
+
+    console.info(
+        `[EscalationWorker] Verified required MongoDB indexes and started with ${intervalMs}ms check interval.`
+    );
+
+    if (runOnStart) {
+        void triggerCycle();
+    }
+
+    controller.timer = setInterval(() => {
+        void triggerCycle();
+    }, intervalMs);
+
+    return { stop };
 };

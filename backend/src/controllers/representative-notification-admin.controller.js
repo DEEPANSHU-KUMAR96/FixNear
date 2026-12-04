@@ -98,7 +98,7 @@ export const updateAdminRepresentativeResponse = async (req, res) => {
                     responseUpdatedBy: req.user._id,
                 },
             },
-            { new: true, runValidators: true }
+            { returnDocument: "after", runValidators: true }
         )
             .populate("issueId", "title status")
             .populate("representativeId", "name officeType officialTitle")

@@ -107,6 +107,16 @@ const issueEscalationSchema = new mongoose.Schema(
             default: null,
         },
 
+        nextRetryAt: {
+            type: Date,
+            default: null,
+        },
+
+        manualReconciliationRequired: {
+            type: Boolean,
+            default: false,
+        },
+
         resolvedAt: {
             type: Date,
             default: null,
@@ -117,6 +127,14 @@ const issueEscalationSchema = new mongoose.Schema(
 
 issueEscalationSchema.index(
     { escalationStatus: 1, nextEscalationAt: 1 }
+);
+issueEscalationSchema.index(
+    {
+        escalationStatus: 1,
+        manualReconciliationRequired: 1,
+        nextRetryAt: 1,
+        nextEscalationAt: 1,
+    }
 );
 
 const IssueEscalation = mongoose.model(

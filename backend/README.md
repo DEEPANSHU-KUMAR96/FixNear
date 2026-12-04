@@ -77,3 +77,102 @@ All `/api/admin/representatives*`, `/api/admin/jurisdictions*`, `/api/admin/repr
 - `GET /api/admin/representative-audit-logs` lists recent representative, jurisdiction, and response-management audit events.
 
 Community support reuses the existing issue upvote records and endpoints; no separate support collection is used. Public issue feeds expose the aggregate count and the authenticated viewer's own support state, never the voter ID list.
+
+## SLA Escalation & Manual Reconciliation
+
+FixNear tracks automatic SLA escalation notification attempts in the `escalationattempts` collection (`EscalationAttempt`, unique on `{ escalationId: 1, level: 1 }`) alongside SLA state in `issueescalations` (`IssueEscalation`).
+
+### What `delivery_unknown` means and why retries halt
+
+Gmail `users.messages.send` does not provide a reliable idempotency key. If a send request times out, is aborted on shutdown, fails with an ambiguous `5xx`/network error, or the worker loses its lease/crashes while an attempt is in `sending`, the system cannot know whether Gmail actually delivered the email:
+
+- `EscalationAttempt.status` transitions to `"delivery_unknown"`.
+- `IssueEscalation.manualReconciliationRequired` is set to `true`.
+- All automatic retries for that `IssueEscalation` halt immediately to prevent duplicate escalation emails to officials.
+
+### Finding affected records in MongoDB
+
+Query unresolved or stale in-flight attempts and paused escalations:
+
+```js
+// Ambiguous Gmail delivery attempts awaiting operator verification
+db.escalationattempts.find({ status: "delivery_unknown" }).sort({ updatedAt: -1 });
+
+// Stale in-flight attempts whose lease already expired (will convert to delivery_unknown on next sweep)
+db.escalationattempts.find({ status: "sending", leaseExpiresAt: { $lte: new Date() } });
+
+// IssueEscalation records paused for manual reconciliation
+db.issueescalations.find({ manualReconciliationRequired: true });
+```
+
+### Confirming whether Gmail sent the email
+
+1. Inspect the flagged `EscalationAttempt` document for `issueId`, `level`, `recipientEmail`, `sendingStartedAt`, `errorCode`, and `errorMessage`.
+2. Open the sender mailbox's **Sent** folder (or Google Workspace Email Log Search) and filter by `recipientEmail`, the complaint ID/title in the subject (`SLA Escalation` / issue title), and the time window starting at `sendingStartedAt`.
+3. Also fetch the linked complaint (`db.issues.findOne({ _id: attempt.issueId })`) to verify whether it has already been marked `"Resolved"`.
+
+### Safe reconciliation procedures (do not blindly resend)
+
+Choose the branch matching what you confirmed in Gmail and the complaint status:
+
+1. **Email WAS delivered by Gmail (do NOT resend):**
+   - If the complaint is still unresolved and you located the Gmail message ID, transition the attempt back to an uncommitted `"sent"` state so the worker safely advances `IssueEscalation` on its next cycle without calling `sendEmail`:
+     ```js
+     db.escalationattempts.updateOne(
+       { _id: attempt._id, status: "delivery_unknown" },
+       {
+         $set: {
+           status: "sent",
+           gmailMessageId: "<gmail-message-id-or-verified>",
+           sentAt: new Date("<sent-timestamp>"),
+           errorCode: null,
+           errorMessage: null,
+           escalationCommitted: false
+         }
+       }
+     );
+     db.issueescalations.updateOne(
+       { _id: attempt.escalationId },
+       { $set: { manualReconciliationRequired: false, nextRetryAt: null } }
+     );
+     ```
+2. **Email was NOT delivered by Gmail:**
+   - Re-queue the exact same attempt record for one controlled retry on the next cycle instead of creating a new level or blindly emailing out-of-band:
+     ```js
+     const retryNow = new Date();
+     db.escalationattempts.updateOne(
+       { _id: attempt._id, status: "delivery_unknown" },
+       {
+         $set: {
+           status: "failed",
+           nextRetryAt: retryNow,
+           errorCode: "manual_requeue",
+           errorMessage: "Operator verified email was not sent in Gmail Sent folder."
+         }
+       }
+     );
+     db.issueescalations.updateOne(
+       { _id: attempt.escalationId, escalationStatus: { $in: ["active", "overdue", "escalated"] } },
+       { $set: { manualReconciliationRequired: false, nextRetryAt: retryNow } }
+     );
+     ```
+3. **Complaint is already `Resolved` or cancelled:**
+   - Never trigger an escalation email. Clear pending retry fields and mark `IssueEscalation` terminal if still active, then mark the attempt reconciled:
+     ```js
+     db.issueescalations.updateOne(
+       { _id: attempt.escalationId, escalationStatus: { $in: ["active", "overdue", "escalated"] } },
+       {
+         $set: {
+           escalationStatus: "resolved",
+           nextEscalationAt: null,
+           nextRetryAt: null,
+           manualReconciliationRequired: false,
+           resolvedAt: new Date()
+         }
+       }
+     );
+     db.escalationattempts.updateOne(
+       { _id: attempt._id, status: "delivery_unknown" },
+       { $set: { escalationCommitted: true, committedAt: new Date() } }
+     );
+     ```

@@ -1,6 +1,16 @@
 
+import EscalationRule from "../models/escalation-rule.model.js";
+import IssueEscalation from "../models/issue-escalation.model.js";
+
+const ACTIVE_ESCALATION_STATUSES = ["active", "overdue", "escalated"];
+
 const addHours = (date, hours) =>
     new Date(date.getTime() + hours * 60 * 60 * 1000);
+
+const execLean = (queryOrValue) =>
+    queryOrValue && typeof queryOrValue.lean === "function"
+        ? queryOrValue.lean()
+        : queryOrValue;
 
 /**
  * Calculate complaint resolution deadline.
@@ -123,4 +133,201 @@ export const buildInitialSlaSchedule = ({ issue, rule }) => {
         dueAt,
         nextEscalationAt,
     };
+};
+
+/**
+ * Synchronize IssueEscalation to resolved without modifying cancelled/exhausted/already-resolved records.
+ */
+export const resolveIssueEscalation = async (
+    issueId,
+    { IssueEscalationModel = IssueEscalation, now = new Date() } = {}
+) => {
+    if (!issueId) return null;
+    return IssueEscalationModel.findOneAndUpdate(
+        {
+            issueId,
+            escalationStatus: { $nin: ["cancelled", "exhausted", "resolved"] },
+        },
+        {
+            $set: {
+                escalationStatus: "resolved",
+                nextEscalationAt: null,
+                nextRetryAt: null,
+                manualReconciliationRequired: false,
+                resolvedAt: now,
+            },
+        },
+        { returnDocument: "after", runValidators: true }
+    );
+};
+
+/**
+ * Cancel an active/overdue/escalated tracking record cleanly without touching terminal states.
+ */
+export const cancelIssueEscalation = async (
+    issueId,
+    { IssueEscalationModel = IssueEscalation } = {}
+) => {
+    if (!issueId) return null;
+    return IssueEscalationModel.findOneAndUpdate(
+        {
+            issueId,
+            escalationStatus: { $in: ACTIVE_ESCALATION_STATUSES },
+        },
+        {
+            $set: {
+                escalationStatus: "cancelled",
+                nextEscalationAt: null,
+                nextRetryAt: null,
+                manualReconciliationRequired: false,
+            },
+        },
+        { returnDocument: "after", runValidators: true }
+    );
+};
+
+/**
+ * Synchronize IssueEscalation when an issue's status, category, or priority changes.
+ */
+export const syncIssueEscalationOnMutation = async (
+    issue,
+    {
+        categoryChanged = false,
+        priorityChanged = false,
+        IssueEscalationModel = IssueEscalation,
+        EscalationRuleModel = EscalationRule,
+        now = new Date(),
+    } = {}
+) => {
+    if (!issue?._id) return null;
+
+    if (issue.status === "Resolved") {
+        return resolveIssueEscalation(issue._id, { IssueEscalationModel, now });
+    }
+
+    if (!categoryChanged && !priorityChanged) {
+        return null;
+    }
+
+    const existing = await execLean(
+        IssueEscalationModel.findOne({ issueId: issue._id })
+    );
+
+    if (existing && !ACTIVE_ESCALATION_STATUSES.includes(existing.escalationStatus)) {
+        return existing;
+    }
+
+    const matchingRule = await execLean(
+        EscalationRuleModel.findOne({
+            category: issue.category,
+            priority: issue.priority,
+            isActive: true,
+        })
+    );
+
+    if (!existing) {
+        if (!matchingRule) {
+            return null;
+        }
+        const { dueAt, nextEscalationAt } = buildInitialSlaSchedule({
+            issue,
+            rule: matchingRule,
+        });
+        try {
+            return await IssueEscalationModel.create({
+                issueId: issue._id,
+                ruleId: matchingRule._id,
+                dueAt,
+                nextEscalationAt,
+                escalationStatus: dueAt <= now ? "overdue" : "active",
+                nextRetryAt: null,
+                manualReconciliationRequired: false,
+            });
+        } catch (error) {
+            if (error?.code === 11000) {
+                return null;
+            }
+            throw error;
+        }
+    }
+
+    if (!matchingRule) {
+        return IssueEscalationModel.findOneAndUpdate(
+            {
+                _id: existing._id,
+                escalationStatus: { $in: ACTIVE_ESCALATION_STATUSES },
+            },
+            {
+                $set: {
+                    escalationStatus: "cancelled",
+                    nextEscalationAt: null,
+                    nextRetryAt: null,
+                    manualReconciliationRequired: false,
+                },
+            },
+            { returnDocument: "after", runValidators: true }
+        );
+    }
+
+    const dueAt = calculateSlaDeadline({
+        createdAt: issue.createdAt || now,
+        slaHours: matchingRule.slaHours,
+    });
+    const nextEscalationAt = calculateNextEscalationAt({
+        createdAt: issue.createdAt || now,
+        escalationLevels: matchingRule.escalationLevels,
+        currentLevel: existing.currentLevel,
+    });
+
+    if (existing.currentLevel > 0 && !nextEscalationAt) {
+        return IssueEscalationModel.findOneAndUpdate(
+            {
+                _id: existing._id,
+                escalationStatus: { $in: ACTIVE_ESCALATION_STATUSES },
+                currentLevel: existing.currentLevel,
+            },
+            {
+                $set: {
+                    ruleId: matchingRule._id,
+                    dueAt,
+                    escalationStatus: "exhausted",
+                    nextEscalationAt: null,
+                    nextRetryAt: null,
+                    manualReconciliationRequired: false,
+                },
+            },
+            { returnDocument: "after", runValidators: true }
+        );
+    }
+
+    if (nextEscalationAt && nextEscalationAt < dueAt) {
+        throw new Error("Escalation deadline cannot be earlier than the SLA deadline");
+    }
+
+    const nextStatus =
+        existing.currentLevel > 0
+            ? existing.escalationStatus
+            : dueAt <= now
+                ? "overdue"
+                : "active";
+
+    return IssueEscalationModel.findOneAndUpdate(
+        {
+            _id: existing._id,
+            escalationStatus: { $in: ACTIVE_ESCALATION_STATUSES },
+            currentLevel: existing.currentLevel,
+        },
+        {
+            $set: {
+                ruleId: matchingRule._id,
+                dueAt,
+                nextEscalationAt,
+                escalationStatus: nextStatus,
+                ...(existing.manualReconciliationRequired !== true && {
+                    nextRetryAt: null,
+                }),
+            },
+        },
+        { returnDocument: "after", runValidators: true }
+    );
 };

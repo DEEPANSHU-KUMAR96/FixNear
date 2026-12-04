@@ -1,9 +1,12 @@
 import mongoose from "mongoose";
 import Contact from "../models/contact.model.js";
 import Issue from "../models/issue.model.js";
-import IssueEscalation from "../models/issue-escalation.model.js";
 import User from "../models/user.model.js";
 import Notification from "../models/notification.model.js";
+import {
+    cancelIssueEscalation,
+    resolveIssueEscalation,
+} from "../services/escalation-sla.service.js";
 
 const inquiryStatuses = ["Pending", "Reviewed", "Responded"];
 const issueStatuses = ["Reported", "In Progress", "Resolved"];
@@ -53,7 +56,7 @@ export const updateInquiryStatus = async (req, res) => {
         const inquiry = await Contact.findByIdAndUpdate(
             req.params.id,
             { status },
-            { new: true, runValidators: true }
+            { returnDocument: "after", runValidators: true }
         );
         if (!inquiry) {
             return res.status(404).json({
@@ -216,20 +219,7 @@ export const updateAdminIssueStatus = async (req, res) => {
 
         if (status === "Resolved") {
             try {
-                await IssueEscalation.findOneAndUpdate(
-                    {
-                        issueId: issue._id,
-                        escalationStatus: { $nin: ["cancelled", "exhausted", "resolved"] },
-                    },
-                    {
-                        $set: {
-                            escalationStatus: "resolved",
-                            nextEscalationAt: null,
-                            resolvedAt: new Date(),
-                        },
-                    },
-                    { new: true, runValidators: true }
-                );
+                await resolveIssueEscalation(issue._id);
             } catch (escalationErr) {
                 console.error("Failed to resolve issue escalation:", escalationErr);
             }
@@ -288,6 +278,11 @@ export const deleteAdminIssue = async (req, res) => {
                 success: false,
                 message: "Issue not found",
             });
+        }
+        try {
+            await cancelIssueEscalation(issue._id);
+        } catch (escalationErr) {
+            console.error("Failed to cancel escalation for deleted issue:", escalationErr);
         }
         return res.status(200).json({
             success: true,

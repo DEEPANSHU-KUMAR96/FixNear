@@ -71,7 +71,17 @@ const createMimeMessage = ({ to, subject, text, html }) => {
     return `${mimeHeaders.join("\r\n")}\r\n\r\n${mimeBody}`;
 };
 
-const getFailureCategory = (error) => {
+const getFailureCategory = (error, wasAborted = false) => {
+    if (
+        wasAborted ||
+        error?.name === "AbortError" ||
+        error?.name === "TimeoutError" ||
+        error?.code === "ABORT_ERR" ||
+        error?.code === "ETIMEDOUT" ||
+        error?.code === "gmail_request_timeout"
+    ) {
+        return "gmail_request_timeout";
+    }
     const status = error?.response?.status;
     const apiError = error?.response?.data?.error;
     const reason = error?.response?.data?.error?.errors?.[0]?.reason;
@@ -106,17 +116,51 @@ export const isPasswordResetEmailConfigured = () => {
         || new URL(config.FRONTEND_URL).protocol === "https:";
 };
 
-export const sendEmail = async ({ to, subject, text, html }) => {
+export const sendEmail = async ({ to, subject, text, html, timeoutMs, signal } = {}) => {
     const raw = Buffer.from(
         createMimeMessage({ to, subject, text, html }),
         "utf8"
     ).toString("base64url");
 
+    let timeoutTimer;
+    let requestController;
+    const requestOptions = {};
+
+    if (signal || (Number.isFinite(timeoutMs) && timeoutMs > 0)) {
+        requestController = new AbortController();
+        if (signal) {
+            if (signal.aborted) {
+                requestController.abort(signal.reason);
+            } else {
+                signal.addEventListener(
+                    "abort",
+                    () => requestController.abort(signal.reason),
+                    { once: true }
+                );
+            }
+        }
+        if (Number.isFinite(timeoutMs) && timeoutMs > 0) {
+            timeoutTimer = setTimeout(() => {
+                const timeoutError = new Error(`Gmail API request timed out after ${timeoutMs}ms`);
+                timeoutError.name = "TimeoutError";
+                timeoutError.code = "gmail_request_timeout";
+                requestController.abort(timeoutError);
+            }, timeoutMs);
+        }
+        requestOptions.signal = requestController.signal;
+        if (Number.isFinite(timeoutMs) && timeoutMs > 0) {
+            requestOptions.timeout = timeoutMs;
+        }
+    }
+
     try {
-        const response = await gmail.users.messages.send({
+        const sendParams = {
             userId: "me",
             requestBody: { raw },
-        });
+        };
+        const response = Object.keys(requestOptions).length > 0
+            ? await gmail.users.messages.send(sendParams, requestOptions)
+            : await gmail.users.messages.send(sendParams);
 
         if (!response.data?.id) {
             throw new Error("Gmail API did not confirm the sent message");
@@ -124,16 +168,22 @@ export const sendEmail = async ({ to, subject, text, html }) => {
 
         return response.data;
     } catch (error) {
-        const category = getFailureCategory(error);
+        const wasAborted = Boolean(requestController?.signal?.aborted);
+        const category = getFailureCategory(error, wasAborted);
         const status = error?.response?.status;
         console.error("Gmail API email delivery failed:", {
             category,
             status,
+            aborted: wasAborted,
         });
         const deliveryError = new Error("Gmail API email delivery failed");
         deliveryError.code = category;
-        deliveryError.deliveryOutcomeUnknown = !Number.isInteger(status) || status >= 500;
+        deliveryError.deliveryOutcomeUnknown = wasAborted || !Number.isInteger(status) || status >= 500;
         throw deliveryError;
+    } finally {
+        if (timeoutTimer) {
+            clearTimeout(timeoutTimer);
+        }
     }
 };
 

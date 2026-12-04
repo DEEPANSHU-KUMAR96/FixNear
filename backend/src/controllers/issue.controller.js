@@ -4,7 +4,12 @@ import EscalationRule from "../models/escalation-rule.model.js";
 import IssueEscalation from "../models/issue-escalation.model.js";
 import Notification from "../models/notification.model.js";
 import User from "../models/user.model.js";
-import { buildInitialSlaSchedule } from "../services/escalation-sla.service.js";
+import {
+    buildInitialSlaSchedule,
+    cancelIssueEscalation,
+    resolveIssueEscalation,
+    syncIssueEscalationOnMutation,
+} from "../services/escalation-sla.service.js";
 import { uploadIssueImage } from "../services/imagekit.service.js";
 import { lookupRepresentativesForPoint } from "../services/representative-mapping.service.js";
 import { toIssueView, toPublicIssueView } from "../utils/issue-view.utils.js";
@@ -393,13 +398,17 @@ export const updateIssue = async (req, res) => {
         const uploadedImage = await uploadImageFromRequest(req, res);
         if (uploadedImage === false) return;
 
+        const previousCategory = issue.category;
+        const previousPriority = issue.priority;
+
         for (const field of allowedFields) {
             if (Object.hasOwn(updates, field)) {
                 issue[field] = updates[field];
             }
         }
         const locationChanged = Object.hasOwn(updates, "location");
-        const categoryChanged = Object.hasOwn(updates, "category");
+        const categoryChanged = issue.category !== previousCategory;
+        const priorityChanged = issue.priority !== previousPriority;
         if (hasCoordinates) {
             issue.geoLocation = updatedGeoLocation || undefined;
         } else if (locationChanged) {
@@ -420,6 +429,14 @@ export const updateIssue = async (req, res) => {
         }
 
         await issue.save();
+        try {
+            await syncIssueEscalationOnMutation(issue, {
+                categoryChanged,
+                priorityChanged,
+            });
+        } catch (escalationErr) {
+            console.error("Failed to synchronize issue escalation on update:", escalationErr);
+        }
         return res.status(200).json({
             success: true,
             message: "Issue updated successfully",
@@ -454,6 +471,11 @@ export const deleteIssue = async (req, res) => {
                 success: false,
                 message: "Issue not found or unauthorized"
             });
+        }
+        try {
+            await cancelIssueEscalation(issue._id);
+        } catch (escalationErr) {
+            console.error("Failed to cancel escalation on issue deletion:", escalationErr);
         }
         return res.status(200).json({
             success: true,
@@ -509,6 +531,14 @@ export const updateIssueStatus = async (req, res) => {
         });
 
         await issue.save();
+
+        if (status === "Resolved") {
+            try {
+                await resolveIssueEscalation(issue._id);
+            } catch (escalationErr) {
+                console.error("Failed to resolve issue escalation:", escalationErr);
+            }
+        }
 
         if (issue.createdBy) {
             const citizenId = issue.createdBy._id || issue.createdBy;
