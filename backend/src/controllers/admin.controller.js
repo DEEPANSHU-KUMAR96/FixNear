@@ -5,6 +5,7 @@ import User from "../models/user.model.js";
 import Notification from "../models/notification.model.js";
 import {
     cancelIssueEscalation,
+    reactivateIssueEscalation,
     resolveIssueEscalation,
 } from "../services/escalation-sla.service.js";
 
@@ -206,24 +207,45 @@ export const updateAdminIssueStatus = async (req, res) => {
             });
         }
 
-        issue.status = status;
+        const previousStatus = issue.status;
         if (!Array.isArray(issue.history)) {
             issue.history = [];
         }
+        const previousHistoryLength = issue.history.length;
+
+        issue.status = status;
         issue.history.push({
             status,
             changedAt: new Date(),
         });
         await issue.save();
-        await issue.populate("createdBy", "name email");
 
-        if (status === "Resolved") {
-            try {
+        try {
+            if (status === "Resolved") {
                 await resolveIssueEscalation(issue._id);
-            } catch (escalationErr) {
-                console.error("Failed to resolve issue escalation:", escalationErr);
+            } else if (previousStatus === "Resolved") {
+                await reactivateIssueEscalation(issue, { previousStatus });
             }
+        } catch (escalationErr) {
+            console.error(
+                `[EscalationSync] Failed synchronizing escalation for admin status update (${previousStatus} -> ${status}) on issue ${issue._id}; reverting status:`,
+                escalationErr
+            );
+            issue.status = previousStatus;
+            issue.history = issue.history.slice(0, previousHistoryLength);
+            await issue.save().catch((rollbackErr) => {
+                console.error(
+                    `[EscalationSync] Critical: failed reverting issue ${issue._id} status after SLA sync failure:`,
+                    rollbackErr
+                );
+            });
+            return res.status(500).json({
+                success: false,
+                message: "Failed to synchronize SLA escalation state; issue status change reverted",
+            });
         }
+
+        await issue.populate("createdBy", "name email");
 
         // Notify the reporting citizen of status update
         if (issue.createdBy) {

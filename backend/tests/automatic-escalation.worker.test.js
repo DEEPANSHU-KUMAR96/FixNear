@@ -1,5 +1,6 @@
 import test from "node:test";
 import assert from "node:assert/strict";
+import mongoose from "mongoose";
 import {
     ensureEscalationWorkerIndexes,
     processEscalationRecord,
@@ -9,11 +10,16 @@ import {
 } from "../src/workers/automatic-escalation.worker.js";
 import {
     cancelIssueEscalation,
+    reactivateIssueEscalation,
     resolveIssueEscalation,
     syncIssueEscalationOnMutation,
 } from "../src/services/escalation-sla.service.js";
+import { sendEmail } from "../src/services/email.service.js";
+import { createShutdownHandler, startServer } from "../src/server-lifecycle.js";
+import connectToDb from "../src/config/database.js";
 import Issue from "../src/models/issue.model.js";
 import IssueEscalation from "../src/models/issue-escalation.model.js";
+import EscalationAttempt from "../src/models/escalation-attempt.model.js";
 import EscalationRule from "../src/models/escalation-rule.model.js";
 import Notification from "../src/models/notification.model.js";
 import {
@@ -113,7 +119,12 @@ const applyUpdate = (doc, update = {}, isInsert = false) => {
     }
 };
 
-const createInMemoryCollection = ({ uniqueKeys = [], indexKeys = [], defaults = {} } = {}) => {
+const createInMemoryCollection = ({
+    uniqueKeys = [],
+    indexKeys = [],
+    ttlKeys = [],
+    defaults = {},
+} = {}) => {
     let seq = 1;
     const rows = [];
 
@@ -195,6 +206,11 @@ const createInMemoryCollection = ({ uniqueKeys = [], indexKeys = [], defaults = 
                         key: Object.fromEntries(fields.map((f) => [f, 1])),
                         unique: false,
                     })),
+                    ...ttlKeys.map(([field, expireAfterSeconds]) => ({
+                        key: { [field]: 1 },
+                        unique: false,
+                        expireAfterSeconds,
+                    })),
                 ];
             },
         },
@@ -273,20 +289,35 @@ const setupScenario = ({ issueOverrides = {}, escalationOverrides = {}, ruleOver
     const IssueModel = createInMemoryCollection();
     const IssueEscalationModel = createInMemoryCollection({
         uniqueKeys: [["issueId"]],
-        indexKeys: [[
-            "escalationStatus",
-            "manualReconciliationRequired",
-            "nextRetryAt",
-            "nextEscalationAt",
-        ]],
-        defaults: { currentLevel: 0, history: [], escalationStatus: "active", assignedRepresentative: null },
+        indexKeys: [
+            [
+                "escalationStatus",
+                "manualReconciliationRequired",
+                "nextRetryAt",
+                "nextEscalationAt",
+            ],
+            ["escalationStatus", "dueAt", "_id"],
+        ],
+        defaults: {
+            currentLevel: 0,
+            escalationEpoch: 1,
+            history: [],
+            escalationStatus: "active",
+            assignedRepresentative: null,
+        },
     });
-    const EscalationRuleModel = createInMemoryCollection();
+    const EscalationRuleModel = createInMemoryCollection({
+        uniqueKeys: [["category", "priority"]],
+    });
     const EscalationAttemptModel = createInMemoryCollection({
         uniqueKeys: [["escalationId", "level"]],
-        defaults: { attemptCount: 1, escalationCommitted: false },
+        indexKeys: [["status", "escalationCommitted"]],
+        defaults: { attemptCount: 1, escalationEpoch: 1, escalationCommitted: false },
     });
-    const WorkerLockModel = createInMemoryCollection({ uniqueKeys: [["name"]] });
+    const WorkerLockModel = createInMemoryCollection({
+        uniqueKeys: [["name"]],
+        ttlKeys: [["expiresAt", 0]],
+    });
     const NotificationModel = createInMemoryCollection();
     const UserModel = createInMemoryCollection();
 
@@ -785,7 +816,10 @@ const createMockIndexedModel = ({
 test("9. Missing unique index causes worker startup to fail safely (autoIndex disabled and post-create failure)", async () => {
     const validLockModel = createMockIndexedModel({
         name: "WorkerLock",
-        initialIndexes: [{ key: { name: 1 }, unique: true }],
+        initialIndexes: [
+            { key: { name: 1 }, unique: true },
+            { key: { expiresAt: 1 }, unique: false, expireAfterSeconds: 0 },
+        ],
     });
     const validEscalationModel = createMockIndexedModel({
         name: "IssueEscalation",
@@ -800,14 +834,25 @@ test("9. Missing unique index causes worker startup to fail safely (autoIndex di
                 },
                 unique: false,
             },
+            {
+                key: { escalationStatus: 1, dueAt: 1, _id: 1 },
+                unique: false,
+            },
         ],
+    });
+    const validRuleModel = createMockIndexedModel({
+        name: "EscalationRule",
+        initialIndexes: [{ key: { category: 1, priority: 1 }, unique: true }],
     });
 
     // Case A: autoIndex disabled & unique compound index missing on EscalationAttempt
     let createAttempted = false;
     const missingAttemptDisabled = createMockIndexedModel({
         name: "EscalationAttempt",
-        initialIndexes: [{ key: { escalationId: 1, level: 1 }, unique: false }],
+        initialIndexes: [
+            { key: { escalationId: 1, level: 1 }, unique: false },
+            { key: { status: 1, escalationCommitted: 1 }, unique: false },
+        ],
         autoIndex: false,
         onCreateIndexes: () => {
             createAttempted = true;
@@ -821,6 +866,7 @@ test("9. Missing unique index causes worker startup to fail safely (autoIndex di
                 EscalationAttemptModel: missingAttemptDisabled,
                 WorkerLockModel: validLockModel,
                 IssueEscalationModel: validEscalationModel,
+                EscalationRuleModel: validRuleModel,
             }),
         /autoIndex is disabled/i
     );
@@ -837,7 +883,10 @@ test("9. Missing unique index causes worker startup to fail safely (autoIndex di
     });
     const validAttemptModel = createMockIndexedModel({
         name: "EscalationAttempt",
-        initialIndexes: [{ key: { escalationId: 1, level: 1 }, unique: true }],
+        initialIndexes: [
+            { key: { escalationId: 1, level: 1 }, unique: true },
+            { key: { status: 1, escalationCommitted: 1 }, unique: false },
+        ],
     });
 
     await assert.rejects(
@@ -846,6 +895,7 @@ test("9. Missing unique index causes worker startup to fail safely (autoIndex di
                 EscalationAttemptModel: validAttemptModel,
                 WorkerLockModel: brokenLockModel,
                 IssueEscalationModel: validEscalationModel,
+                EscalationRuleModel: validRuleModel,
             }),
         /could not be verified/i
     );
@@ -857,12 +907,17 @@ test("10. Existing required unique indexes allow worker startup cleanly even whe
         initialIndexes: [
             { key: { _id: 1 } },
             { key: { escalationId: 1, level: 1 }, unique: true },
+            { key: { status: 1, escalationCommitted: 1 }, unique: false },
         ],
         autoIndex: false,
     });
     const lockModel = createMockIndexedModel({
         name: "WorkerLock",
-        initialIndexes: [{ key: { _id: 1 } }, { key: { name: 1 }, unique: true }],
+        initialIndexes: [
+            { key: { _id: 1 } },
+            { key: { name: 1 }, unique: true },
+            { key: { expiresAt: 1 }, unique: false, expireAfterSeconds: 0 },
+        ],
         autoIndex: false,
     });
     const issueEscalationModel = createMockIndexedModel({
@@ -879,6 +934,15 @@ test("10. Existing required unique indexes allow worker startup cleanly even whe
                 },
                 unique: false,
             },
+            { key: { escalationStatus: 1, dueAt: 1, _id: 1 }, unique: false },
+        ],
+        autoIndex: false,
+    });
+    const ruleModel = createMockIndexedModel({
+        name: "EscalationRule",
+        initialIndexes: [
+            { key: { _id: 1 } },
+            { key: { category: 1, priority: 1 }, unique: true },
         ],
         autoIndex: false,
     });
@@ -888,6 +952,7 @@ test("10. Existing required unique indexes allow worker startup cleanly even whe
         EscalationAttemptModel: attemptModel,
         WorkerLockModel: lockModel,
         IssueEscalationModel: issueEscalationModel,
+        EscalationRuleModel: ruleModel,
     });
 
     assert.equal(typeof worker.stop, "function");
@@ -1994,12 +2059,23 @@ test("26. Final escalation level transitions to exhausted, clears schedules, pre
 test("27. Compound IssueEscalation query index is required when autoIndex is disabled and created once when enabled", async () => {
     const attemptModel = createMockIndexedModel({
         name: "EscalationAttempt",
-        initialIndexes: [{ key: { escalationId: 1, level: 1 }, unique: true }],
+        initialIndexes: [
+            { key: { escalationId: 1, level: 1 }, unique: true },
+            { key: { status: 1, escalationCommitted: 1 }, unique: false },
+        ],
         autoIndex: false,
     });
     const lockModel = createMockIndexedModel({
         name: "WorkerLock",
-        initialIndexes: [{ key: { name: 1 }, unique: true }],
+        initialIndexes: [
+            { key: { name: 1 }, unique: true },
+            { key: { expiresAt: 1 }, unique: false, expireAfterSeconds: 0 },
+        ],
+        autoIndex: false,
+    });
+    const ruleModel = createMockIndexedModel({
+        name: "EscalationRule",
+        initialIndexes: [{ key: { category: 1, priority: 1 }, unique: true }],
         autoIndex: false,
     });
 
@@ -2016,11 +2092,12 @@ test("27. Compound IssueEscalation query index is required when autoIndex is dis
                 EscalationAttemptModel: attemptModel,
                 WorkerLockModel: lockModel,
                 IssueEscalationModel: escMissingCompoundDisabled,
+                EscalationRuleModel: ruleModel,
             }),
         /IssueEscalation.*autoIndex is disabled/i
     );
 
-    // autoIndex: true builds the compound index via createIndexes() at most once per model
+    // autoIndex: true builds the compound and overdue sort indexes via createIndexes() at most once per model
     let escCreateCalls = 0;
     const escAutoBuild = createMockIndexedModel({
         name: "IssueEscalation",
@@ -2028,15 +2105,21 @@ test("27. Compound IssueEscalation query index is required when autoIndex is dis
         autoIndex: true,
         onCreateIndexes: (indexes) => {
             escCreateCalls += 1;
-            indexes.push({
-                key: {
-                    escalationStatus: 1,
-                    manualReconciliationRequired: 1,
-                    nextRetryAt: 1,
-                    nextEscalationAt: 1,
+            indexes.push(
+                {
+                    key: {
+                        escalationStatus: 1,
+                        manualReconciliationRequired: 1,
+                        nextRetryAt: 1,
+                        nextEscalationAt: 1,
+                    },
+                    unique: false,
                 },
-                unique: false,
-            });
+                {
+                    key: { escalationStatus: 1, dueAt: 1, _id: 1 },
+                    unique: false,
+                }
+            );
         },
     });
 
@@ -2044,6 +2127,7 @@ test("27. Compound IssueEscalation query index is required when autoIndex is dis
         EscalationAttemptModel: attemptModel,
         WorkerLockModel: lockModel,
         IssueEscalationModel: escAutoBuild,
+        EscalationRuleModel: ruleModel,
     });
     assert.equal(verified.verified, true);
     assert.equal(escCreateCalls, 1);
@@ -2324,4 +2408,1295 @@ test("29. Issue and admin controllers synchronize IssueEscalation on update, res
     assert.equal(synced4.nextEscalationAt, null);
     assert.equal(synced4.nextRetryAt, null);
     assert.equal(synced4.manualReconciliationRequired, false);
+});
+
+test("30. Concurrent category/priority change during representative lookup aborts safely without sending or reserving", async () => {
+    const env = setupScenario();
+    await env.EscalationRuleModel.create({
+        _id: "rule-road-low",
+        category: "Road",
+        priority: "Low",
+        isActive: true,
+        slaHours: 48,
+        escalationLevels: [
+            { level: 1, afterHours: 48, targetOfficeTypes: ["Department Officer"] },
+        ],
+    });
+
+    let emailCalls = 0;
+    const now = new Date("2026-12-01T12:05:00.000Z");
+
+    const result = await processEscalationRecord(
+        deepClone(env.IssueEscalationModel._rows[0]),
+        now,
+        {
+            ...env,
+            nowFn: () => now,
+            lookupRepresentativesFn: async () => {
+                // Concurrent PATCH /api/issues/:id updates category/priority and re-targets ruleId mid-lookup
+                env.IssueModel._rows[0].category = "Road";
+                env.IssueModel._rows[0].priority = "Low";
+                await syncIssueEscalationOnMutation(env.IssueModel._rows[0], {
+                    categoryChanged: true,
+                    priorityChanged: true,
+                    IssueEscalationModel: env.IssueEscalationModel,
+                    EscalationRuleModel: env.EscalationRuleModel,
+                    EscalationAttemptModel: env.EscalationAttemptModel,
+                    now,
+                });
+                return env.lookupRepresentativesFn();
+            },
+            sendEmailFn: async () => {
+                emailCalls += 1;
+                return { id: "must-never-send" };
+            },
+        }
+    );
+
+    assert.equal(result.outcome, "skipped_state_changed");
+    assert.equal(emailCalls, 0);
+    assert.equal(env.EscalationAttemptModel._rows.length, 0);
+    assert.equal(env.IssueEscalationModel._rows[0].ruleId, "rule-road-low");
+    assert.equal(env.IssueEscalationModel._rows[0].currentLevel, 0);
+});
+
+test("31. Category/priority change after attempt reservation and before sending deletes reservation and aborts cleanly", async () => {
+    const env = setupScenario();
+    await env.EscalationRuleModel.create({
+        _id: "rule-road-low",
+        category: "Road",
+        priority: "Low",
+        isActive: true,
+        slaHours: 48,
+        escalationLevels: [
+            { level: 1, afterHours: 48, targetOfficeTypes: ["Department Officer"] },
+        ],
+    });
+
+    const origAttemptCreate = env.EscalationAttemptModel.create.bind(
+        env.EscalationAttemptModel
+    );
+    let mutatedAfterReserve = false;
+    env.EscalationAttemptModel.create = async (doc) => {
+        const created = await origAttemptCreate(doc);
+        if (!mutatedAfterReserve) {
+            mutatedAfterReserve = true;
+            env.IssueModel._rows[0].category = "Road";
+            env.IssueModel._rows[0].priority = "Low";
+            env.IssueEscalationModel._rows[0].ruleId = "rule-road-low";
+            env.IssueEscalationModel._rows[0].escalationStatus = "active";
+        }
+        return created;
+    };
+
+    let emailCalls = 0;
+    const now = new Date("2026-12-01T12:05:00.000Z");
+    const result = await processEscalationRecord(
+        deepClone(env.IssueEscalationModel._rows[0]),
+        now,
+        {
+            ...env,
+            nowFn: () => now,
+            sendEmailFn: async () => {
+                emailCalls += 1;
+                return { id: "must-never-send-after-reserve" };
+            },
+        }
+    );
+
+    assert.equal(result.outcome, "skipped_state_changed");
+    assert.equal(emailCalls, 0);
+    assert.equal(env.EscalationAttemptModel._rows.length, 0);
+    assert.equal(env.IssueEscalationModel._rows[0].currentLevel, 0);
+});
+
+test("32. Stale sent-attempt reconciliation (direct and crash recovery) never advances a new rule and does not loop endlessly", async () => {
+    const env = setupScenario();
+    await env.EscalationRuleModel.create({
+        _id: "rule-new",
+        category: "Road",
+        priority: "Low",
+        isActive: true,
+        slaHours: 24,
+        escalationLevels: [
+            { level: 1, afterHours: 24, targetOfficeTypes: ["Department Officer"] },
+        ],
+    });
+
+    // Issue moved to Road/Low (rule-new), while an uncommitted sent attempt exists for rule-1
+    env.IssueModel._rows[0].category = "Road";
+    env.IssueModel._rows[0].priority = "Low";
+    env.IssueEscalationModel._rows[0].ruleId = "rule-new";
+    env.IssueEscalationModel._rows[0].currentLevel = 0;
+
+    await env.EscalationAttemptModel.create({
+        escalationId: "esc-1",
+        ruleId: "rule-1",
+        escalationEpoch: 1,
+        issueId: "issue-1",
+        level: 1,
+        officeType: "Ward Councillor",
+        representativeId: "rep-1",
+        recipientEmail: "ward@example.gov.in",
+        status: "sent",
+        sentAt: new Date("2026-12-01T12:02:00.000Z"),
+        gmailMessageId: "old-rule-sent-1",
+        escalationCommitted: false,
+    });
+
+    let emailsSent = 0;
+    const cycle1 = await runAutomaticEscalationCycle({
+        ...env,
+        nowFn: () => new Date("2026-12-02T01:00:00.000Z"),
+        sendEmailFn: async () => {
+            emailsSent += 1;
+            return { id: "should-not-send" };
+        },
+    });
+
+    assert.equal(emailsSent, 0);
+    assert.equal(env.EscalationAttemptModel._rows[0].escalationCommitted, true);
+    assert.equal(env.IssueEscalationModel._rows[0].currentLevel, 0);
+    assert.equal(env.IssueEscalationModel._rows[0].manualReconciliationRequired, true);
+    assert.equal(env.IssueEscalationModel._rows[0].ruleId, "rule-new");
+
+    // Subsequent cycle skips cleanly without re-sending or looping
+    const cycle2 = await runAutomaticEscalationCycle({
+        ...env,
+        nowFn: () => new Date("2026-12-02T02:00:00.000Z"),
+        sendEmailFn: async () => {
+            emailsSent += 1;
+            return { id: "still-must-not-send" };
+        },
+    });
+    assert.equal(cycle2.checked, 0);
+    assert.equal(emailsSent, 0);
+    assert.equal(cycle1.escalated, 0);
+});
+
+test("33. Invalid, inactive, or misconfigured rules do not starve valid pending complaints", async () => {
+    const env = setupScenario({
+        issueOverrides: {
+            _id: "issue-invalid",
+            title: "Deactivated rule issue",
+            category: "Sanitation",
+            priority: "Low",
+        },
+        escalationOverrides: {
+            _id: "esc-invalid",
+            issueId: "issue-invalid",
+            ruleId: "rule-inactive",
+            nextEscalationAt: new Date("2026-12-01T10:00:00.000Z"),
+        },
+        ruleOverrides: {
+            _id: "rule-inactive",
+            category: "Sanitation",
+            priority: "Low",
+            isActive: false,
+        },
+    });
+
+    // Misconfigured active rule (afterHours: 0 throws inside getNextEscalationLevel)
+    await env.EscalationRuleModel.create({
+        _id: "rule-bad-config",
+        category: "Pothole",
+        priority: "Medium",
+        isActive: true,
+        slaHours: 12,
+        escalationLevels: [{ level: 1, afterHours: 0, targetOfficeTypes: ["Ward Councillor"] }],
+    });
+    await env.IssueModel.create({
+        _id: "issue-bad-config",
+        title: "Broken level config",
+        category: "Pothole",
+        priority: "Medium",
+        status: "In Progress",
+        geoLocation: { type: "Point", coordinates: [77.3178, 28.4089] },
+        createdAt: env.baseTime,
+    });
+    await env.IssueEscalationModel.create({
+        _id: "esc-bad-config",
+        issueId: "issue-bad-config",
+        ruleId: "rule-bad-config",
+        currentLevel: 0,
+        dueAt: new Date("2026-12-01T11:00:00.000Z"),
+        nextEscalationAt: new Date("2026-12-01T11:00:00.000Z"),
+        escalationStatus: "active",
+    });
+
+    // Valid issue queued AFTER the two broken ones
+    await env.EscalationRuleModel.create({
+        _id: "rule-valid",
+        category: "Water",
+        priority: "High",
+        isActive: true,
+        slaHours: 12,
+        escalationLevels: [{ level: 1, afterHours: 12, targetOfficeTypes: ["Ward Councillor"] }],
+    });
+    await env.IssueModel.create({
+        _id: "issue-valid",
+        title: "Valid urgent leak",
+        category: "Water",
+        priority: "High",
+        status: "In Progress",
+        geoLocation: { type: "Point", coordinates: [77.3178, 28.4089] },
+        createdAt: env.baseTime,
+    });
+    await env.IssueEscalationModel.create({
+        _id: "esc-valid",
+        issueId: "issue-valid",
+        ruleId: "rule-valid",
+        currentLevel: 0,
+        dueAt: new Date("2026-12-01T12:00:00.000Z"),
+        nextEscalationAt: new Date("2026-12-01T12:00:00.000Z"),
+        escalationStatus: "active",
+    });
+
+    const cycleNow = new Date("2026-12-01T13:00:00.000Z");
+    const sentTexts = [];
+    const sendEmailFn = async ({ text }) => {
+        sentTexts.push(text);
+        return { id: `msg-${sentTexts.length}` };
+    };
+
+    // With maxRecords: 2, cycle 1 safely cancels esc-invalid & backs off esc-bad-config
+    const c1 = await runAutomaticEscalationCycle({
+        ...env,
+        maxRecords: 2,
+        nowFn: () => cycleNow,
+        sendEmailFn,
+    });
+    assert.equal(c1.checked, 2);
+
+    const invalidRow = env.IssueEscalationModel._rows.find((r) => r._id === "esc-invalid");
+    const badConfigRow = env.IssueEscalationModel._rows.find((r) => r._id === "esc-bad-config");
+    assert.equal(invalidRow.escalationStatus, "cancelled");
+    assert.equal(invalidRow.statusReason, "no_matching_active_rule");
+    assert.ok(badConfigRow.nextRetryAt instanceof Date);
+    assert.ok(badConfigRow.nextRetryAt > cycleNow);
+
+    // Cycle 2 immediately reaches esc-valid cleanly (maxRecords: 1) with zero starvation
+    const c2 = await runAutomaticEscalationCycle({
+        ...env,
+        maxRecords: 1,
+        nowFn: () => new Date("2026-12-01T13:01:00.000Z"),
+        sendEmailFn,
+    });
+    assert.equal(c2.escalated, 1);
+    assert.equal(sentTexts.length, 1);
+    assert.match(sentTexts[0], /Valid urgent leak/);
+});
+
+test("34. MongoDB connection failure prevents false successful server startup", async (t) => {
+    let listened = false;
+    let workerStarted = false;
+
+    const fakeApp = {
+        listen() {
+            listened = true;
+            return { once() {} };
+        },
+    };
+
+    await assert.rejects(
+        () =>
+            startServer({
+                appInstance: fakeApp,
+                connectToDbFn: async () => {
+                    throw new Error("ECONNREFUSED MongoDB");
+                },
+                startWorkerFn: async () => {
+                    workerStarted = true;
+                    return { stop: async () => {} };
+                },
+                isWorkerDisabledFn: () => false,
+                mongooseInstance: { connection: { readyState: 0, close: async () => {} } },
+            }),
+        /ECONNREFUSED MongoDB/
+    );
+    assert.equal(listened, false);
+    assert.equal(workerStarted, false);
+
+    // readyState !== 1 without throw must also abort safely
+    await assert.rejects(
+        () =>
+            startServer({
+                appInstance: fakeApp,
+                connectToDbFn: async () => {},
+                startWorkerFn: async () => {
+                    workerStarted = true;
+                    return { stop: async () => {} };
+                },
+                isWorkerDisabledFn: () => false,
+                mongooseInstance: { connection: { readyState: 0, close: async () => {} } },
+            }),
+        /not ready/i
+    );
+    assert.equal(listened, false);
+    assert.equal(workerStarted, false);
+
+    // connectToDb itself rethrows errors rather than swallowing them
+    t.mock.method(mongoose, "connect", async () => {
+        throw new Error("Simulated Mongo connect failure");
+    });
+    await assert.rejects(() => connectToDb(), /Simulated Mongo connect failure/);
+});
+
+test("35. Worker index failure prevents startup when enabled and verifies TTL/sort/reconciliation/rule indexes", async () => {
+    let listened = false;
+    let dbClosed = false;
+
+    const fakeApp = {
+        listen() {
+            listened = true;
+            return { once() {} };
+        },
+    };
+
+    await assert.rejects(
+        () =>
+            startServer({
+                appInstance: fakeApp,
+                connectToDbFn: async () => {},
+                startWorkerFn: async () => {
+                    throw new Error("Required index missing and autoIndex is disabled");
+                },
+                isWorkerDisabledFn: () => false,
+                mongooseInstance: {
+                    connection: {
+                        readyState: 1,
+                        close: async () => {
+                            dbClosed = true;
+                        },
+                    },
+                },
+            }),
+        /autoIndex is disabled/i
+    );
+    assert.equal(listened, false);
+    assert.equal(dbClosed, true);
+
+    // Verify WorkerLock TTL { expiresAt: 1 }, IssueEscalation overdue sort, EscalationAttempt reconciliation, and EscalationRule indexes
+    const attemptMissingRecon = createMockIndexedModel({
+        name: "EscalationAttempt",
+        initialIndexes: [{ key: { escalationId: 1, level: 1 }, unique: true }],
+        autoIndex: false,
+    });
+    const validLock = createMockIndexedModel({
+        name: "WorkerLock",
+        initialIndexes: [
+            { key: { name: 1 }, unique: true },
+            { key: { expiresAt: 1 }, unique: false, expireAfterSeconds: 0 },
+        ],
+        autoIndex: false,
+    });
+    const validEsc = createMockIndexedModel({
+        name: "IssueEscalation",
+        initialIndexes: [
+            { key: { issueId: 1 }, unique: true },
+            {
+                key: {
+                    escalationStatus: 1,
+                    manualReconciliationRequired: 1,
+                    nextRetryAt: 1,
+                    nextEscalationAt: 1,
+                },
+                unique: false,
+            },
+            { key: { escalationStatus: 1, dueAt: 1, _id: 1 }, unique: false },
+        ],
+        autoIndex: false,
+    });
+    const validRule = createMockIndexedModel({
+        name: "EscalationRule",
+        initialIndexes: [{ key: { category: 1, priority: 1 }, unique: true }],
+        autoIndex: false,
+    });
+
+    await assert.rejects(
+        () =>
+            ensureEscalationWorkerIndexes({
+                EscalationAttemptModel: attemptMissingRecon,
+                WorkerLockModel: validLock,
+                IssueEscalationModel: validEsc,
+                EscalationRuleModel: validRule,
+            }),
+        /status: 1, escalationCommitted: 1/
+    );
+});
+
+test("36. Explicitly disabled worker allows HTTP server startup without worker initialization", async () => {
+    let listenedPort = null;
+    let workerCalled = false;
+
+    const fakeApp = {
+        listen(port, cb) {
+            listenedPort = port;
+            cb?.();
+            return { once() {}, off() {}, close(fn) { fn?.(); } };
+        },
+    };
+
+    const result = await startServer({
+        appInstance: fakeApp,
+        port: 9123,
+        connectToDbFn: async () => {},
+        startWorkerFn: async () => {
+            workerCalled = true;
+            return { stop: async () => {} };
+        },
+        isWorkerDisabledFn: () => true,
+        mongooseInstance: { connection: { readyState: 1, close: async () => {} } },
+    });
+
+    assert.equal(result.started, true);
+    assert.equal(result.escalationWorker, null);
+    assert.equal(listenedPort, 9123);
+    assert.equal(workerCalled, false);
+});
+
+test("37. Distributed lock loss before reservation aborts safely without creating an attempt or sending email", async () => {
+    const env = setupScenario();
+    const now = new Date("2026-12-01T12:05:00.000Z");
+    let lockLost = false;
+    let emailCalls = 0;
+
+    const result = await processEscalationRecord(
+        deepClone(env.IssueEscalationModel._rows[0]),
+        now,
+        {
+            ...env,
+            nowFn: () => now,
+            isLockLostFn: () => lockLost,
+            lookupRepresentativesFn: async () => {
+                lockLost = true;
+                return env.lookupRepresentativesFn();
+            },
+            sendEmailFn: async () => {
+                emailCalls += 1;
+                return { id: "must-not-send-lock-lost" };
+            },
+        }
+    );
+
+    assert.equal(result.outcome, "skipped_lock_lost");
+    assert.equal(emailCalls, 0);
+    assert.equal(env.EscalationAttemptModel._rows.length, 0);
+});
+
+test("38. Distributed lock loss after reservation and before sending deletes own reserved attempt cleanly", async () => {
+    const env = setupScenario();
+    const now = new Date("2026-12-01T12:05:00.000Z");
+    let lockLost = false;
+    let emailCalls = 0;
+
+    const origCreate = env.EscalationAttemptModel.create.bind(env.EscalationAttemptModel);
+    env.EscalationAttemptModel.create = async (doc) => {
+        const created = await origCreate(doc);
+        lockLost = true;
+        return created;
+    };
+
+    const result = await processEscalationRecord(
+        deepClone(env.IssueEscalationModel._rows[0]),
+        now,
+        {
+            ...env,
+            nowFn: () => now,
+            isLockLostFn: () => lockLost,
+            sendEmailFn: async () => {
+                emailCalls += 1;
+                return { id: "must-not-send-after-lock-loss" };
+            },
+        }
+    );
+
+    assert.equal(result.outcome, "skipped_lock_lost");
+    assert.equal(emailCalls, 0);
+    assert.equal(env.EscalationAttemptModel._rows.length, 0);
+});
+
+test("39. Attempt heartbeat DB failure marks still-owned attempt delivery_unknown and leaves foreign attempts untouched", async () => {
+    // Subcase A: transient DB heartbeat error while worker still owns sending attempt -> delivery_unknown
+    const envA = setupScenario();
+    const origFindUpdateA = envA.EscalationAttemptModel.findOneAndUpdate.bind(
+        envA.EscalationAttemptModel
+    );
+    let renewCountA = 0;
+    envA.EscalationAttemptModel.findOneAndUpdate = async (filter, update, options) => {
+        if (filter.status === "sending" && update.$set?.leaseExpiresAt) {
+            renewCountA += 1;
+            throw new Error("Transient MongoDB network error on heartbeat");
+        }
+        return origFindUpdateA(filter, update, options);
+    };
+
+    const nowA = new Date("2026-12-01T12:05:00.000Z");
+    const resA = await processEscalationRecord(
+        deepClone(envA.IssueEscalationModel._rows[0]),
+        nowA,
+        {
+            ...envA,
+            ownerId: "worker-A",
+            attemptLeaseMs: 120,
+            heartbeatIntervalMs: 15,
+            sendTimeoutMs: 500,
+            sendEmailFn: ({ signal }) =>
+                new Promise((_, reject) => {
+                    signal.addEventListener("abort", () => reject(signal.reason), { once: true });
+                }),
+        }
+    );
+
+    assert.ok(renewCountA >= 1);
+    assert.equal(resA.outcome, "delivery_unknown");
+    assert.equal(envA.EscalationAttemptModel._rows[0].status, "delivery_unknown");
+    assert.equal(envA.EscalationAttemptModel._rows[0].errorCode, "attempt_lease_lost");
+    assert.equal(envA.EscalationAttemptModel._rows[0].ownerId, null);
+    assert.equal(envA.EscalationAttemptModel._rows[0].leaseExpiresAt, null);
+    assert.equal(envA.IssueEscalationModel._rows[0].manualReconciliationRequired, true);
+
+    // Subcase B: heartbeat fails because another worker already took over -> foreign state left untouched
+    const envB = setupScenario();
+    const origFindUpdateB = envB.EscalationAttemptModel.findOneAndUpdate.bind(
+        envB.EscalationAttemptModel
+    );
+    envB.EscalationAttemptModel.findOneAndUpdate = async (filter, update, options) => {
+        if (filter.status === "sending" && update.$set?.leaseExpiresAt) {
+            envB.EscalationAttemptModel._rows[0].ownerId = "worker-B";
+            envB.EscalationAttemptModel._rows[0].status = "sent";
+            return null;
+        }
+        return origFindUpdateB(filter, update, options);
+    };
+
+    const nowB = new Date("2026-12-01T12:05:00.000Z");
+    const resB = await processEscalationRecord(
+        deepClone(envB.IssueEscalationModel._rows[0]),
+        nowB,
+        {
+            ...envB,
+            ownerId: "worker-A",
+            attemptLeaseMs: 120,
+            heartbeatIntervalMs: 15,
+            sendTimeoutMs: 500,
+            sendEmailFn: ({ signal }) =>
+                new Promise((_, reject) => {
+                    signal.addEventListener("abort", () => reject(signal.reason), { once: true });
+                }),
+        }
+    );
+
+    assert.equal(resB.outcome, "skipped_attempt_lost_ownership");
+    assert.equal(envB.EscalationAttemptModel._rows[0].ownerId, "worker-B");
+    assert.equal(envB.EscalationAttemptModel._rows[0].status, "sent");
+});
+
+test("40. Old rule failed attempt retry delay does not stall new rule, while delivery_unknown stays paused", async () => {
+    const env = setupScenario();
+    await env.EscalationRuleModel.create({
+        _id: "rule-new",
+        category: "Road",
+        priority: "High",
+        isActive: true,
+        slaHours: 12,
+        escalationLevels: [
+            { level: 1, afterHours: 12, targetOfficeTypes: ["Ward Councillor"] },
+        ],
+    });
+
+    const cycleNow = new Date("2026-12-01T12:05:00.000Z");
+    const futureRetry = new Date("2026-12-01T13:05:00.000Z");
+
+    // Failed attempt from rule-1 has 60m future nextRetryAt
+    await env.EscalationAttemptModel.create({
+        _id: "attempt-old-fail",
+        escalationId: "esc-1",
+        ruleId: "rule-1",
+        escalationEpoch: 1,
+        issueId: "issue-1",
+        level: 1,
+        officeType: "Ward Councillor",
+        representativeId: "rep-1",
+        recipientEmail: "ward@example.gov.in",
+        status: "failed",
+        attemptCount: 3,
+        nextRetryAt: futureRetry,
+    });
+    env.IssueEscalationModel._rows[0].nextRetryAt = futureRetry;
+
+    // Citizen fixes category from Water -> Road -> sync clears old delay & targets rule-new
+    env.IssueModel._rows[0].category = "Road";
+    await syncIssueEscalationOnMutation(env.IssueModel._rows[0], {
+        categoryChanged: true,
+        IssueEscalationModel: env.IssueEscalationModel,
+        EscalationRuleModel: env.EscalationRuleModel,
+        EscalationAttemptModel: env.EscalationAttemptModel,
+        now: cycleNow,
+    });
+
+    let emailsSent = 0;
+    const cycle = await runAutomaticEscalationCycle({
+        ...env,
+        nowFn: () => cycleNow,
+        sendEmailFn: async () => {
+            emailsSent += 1;
+            return { id: "new-rule-immediate-send" };
+        },
+    });
+
+    assert.equal(cycle.escalated, 1);
+    assert.equal(emailsSent, 1);
+    // Preserved historical attempt doc (same _id, not deleted), reset count for new rule & marked sent
+    assert.equal(env.EscalationAttemptModel._rows.length, 1);
+    assert.equal(env.EscalationAttemptModel._rows[0]._id, "attempt-old-fail");
+    assert.equal(env.EscalationAttemptModel._rows[0].ruleId, "rule-new");
+    assert.equal(env.EscalationAttemptModel._rows[0].status, "sent");
+    assert.equal(env.EscalationAttemptModel._rows[0].attemptCount, 1);
+
+    // Contrasting delivery_unknown case: must remain paused across category/priority change
+    const envUnknown = setupScenario({
+        escalationOverrides: { manualReconciliationRequired: true },
+    });
+    await envUnknown.EscalationRuleModel.create({
+        _id: "rule-new-2",
+        category: "Road",
+        priority: "High",
+        isActive: true,
+        slaHours: 12,
+        escalationLevels: [
+            { level: 1, afterHours: 12, targetOfficeTypes: ["Ward Councillor"] },
+        ],
+    });
+    await envUnknown.EscalationAttemptModel.create({
+        escalationId: "esc-1",
+        ruleId: "rule-1",
+        issueId: "issue-1",
+        level: 1,
+        officeType: "Ward Councillor",
+        representativeId: "rep-1",
+        recipientEmail: "ward@example.gov.in",
+        status: "delivery_unknown",
+    });
+    envUnknown.IssueModel._rows[0].category = "Road";
+    await syncIssueEscalationOnMutation(envUnknown.IssueModel._rows[0], {
+        categoryChanged: true,
+        IssueEscalationModel: envUnknown.IssueEscalationModel,
+        EscalationRuleModel: envUnknown.EscalationRuleModel,
+        EscalationAttemptModel: envUnknown.EscalationAttemptModel,
+        now: cycleNow,
+    });
+    assert.equal(envUnknown.IssueEscalationModel._rows[0].manualReconciliationRequired, true);
+    const unknownCycle = await runAutomaticEscalationCycle({
+        ...envUnknown,
+        nowFn: () => cycleNow,
+        sendEmailFn: async () => {
+            throw new Error("Should not resend delivery_unknown");
+        },
+    });
+    assert.equal(unknownCycle.checked, 0);
+});
+
+test("41. Resolved -> In Progress reactivation preserves level/history, avoids post-resolve burst, and respects exhausted/missing rules", async () => {
+    const created = new Date("2026-12-01T00:00:00.000Z");
+    const env = setupScenario({
+        issueOverrides: { createdAt: created, status: "Resolved" },
+        ruleOverrides: {
+            slaHours: 12,
+            escalationLevels: [
+                { level: 1, afterHours: 12, targetOfficeTypes: ["Ward Councillor"] },
+                { level: 2, afterHours: 24, targetOfficeTypes: ["Municipal Officer"] },
+                { level: 3, afterHours: 48, targetOfficeTypes: ["Municipal Officer"] },
+            ],
+        },
+        escalationOverrides: {
+            currentLevel: 1,
+            escalationStatus: "resolved",
+            dueAt: new Date("2026-12-01T12:00:00.000Z"),
+            nextEscalationAt: null,
+            resolvedAt: new Date("2026-12-01T18:00:00.000Z"), // 18h elapsed before resolve
+            escalationEpoch: 1,
+            history: [
+                {
+                    level: 1,
+                    officeType: "Ward Councillor",
+                    representativeId: "rep-1",
+                    escalatedAt: new Date("2026-12-01T12:01:00.000Z"),
+                    reason: "Level 1 already sent",
+                    notificationStatus: "sent",
+                },
+            ],
+        },
+    });
+    await env.EscalationAttemptModel.create({
+        escalationId: "esc-1",
+        ruleId: "rule-1",
+        escalationEpoch: 1,
+        issueId: "issue-1",
+        level: 1,
+        officeType: "Ward Councillor",
+        representativeId: "rep-1",
+        recipientEmail: "ward@example.gov.in",
+        status: "sent",
+        escalationCommitted: true,
+    });
+
+    // Reopen 14 days later -> remaining time for Level 2 is 24h - 18h = 6h (NO immediate burst!)
+    const reopenAt = new Date("2026-12-15T18:00:00.000Z");
+    env.IssueModel._rows[0].status = "In Progress";
+    const reactivated = await reactivateIssueEscalation(env.IssueModel._rows[0], {
+        IssueEscalationModel: env.IssueEscalationModel,
+        EscalationRuleModel: env.EscalationRuleModel,
+        EscalationAttemptModel: env.EscalationAttemptModel,
+        previousStatus: "Resolved",
+        now: reopenAt,
+    });
+
+    assert.equal(reactivated.escalationStatus, "escalated");
+    assert.equal(reactivated.currentLevel, 1);
+    assert.equal(reactivated.escalationEpoch, 2);
+    assert.equal(reactivated.resolvedAt, null);
+    assert.equal(new Date(reactivated.nextEscalationAt).toISOString(), "2026-12-16T00:00:00.000Z");
+    assert.equal(reactivated.history.length, 2);
+    assert.equal(reactivated.history[0].notificationStatus, "sent");
+
+    // Immediately after reopen -> nothing triggers prematurely
+    let emailsSent = 0;
+    const earlyCycle = await runAutomaticEscalationCycle({
+        ...env,
+        nowFn: () => new Date("2026-12-15T19:00:00.000Z"),
+        sendEmailFn: async () => {
+            emailsSent += 1;
+            return { id: "too-early" };
+        },
+    });
+    assert.equal(earlyCycle.checked, 0);
+    assert.equal(emailsSent, 0);
+
+    // At 6h after reopen (Dec 16 00:05) -> Level 2 sends ONCE, and Level 3 schedules 24h later (Dec 17 00:00), not immediately
+    const level2Cycle = await runAutomaticEscalationCycle({
+        ...env,
+        nowFn: () => new Date("2026-12-16T00:05:00.000Z"),
+        sendEmailFn: async () => {
+            emailsSent += 1;
+            return { id: "level-2-sent" };
+        },
+    });
+    assert.equal(level2Cycle.escalated, 1);
+    assert.equal(emailsSent, 1);
+    assert.equal(env.IssueEscalationModel._rows[0].currentLevel, 2);
+    assert.equal(
+        new Date(env.IssueEscalationModel._rows[0].nextEscalationAt).toISOString(),
+        "2026-12-17T00:00:00.000Z"
+    );
+
+    // Reopening an already-exhausted escalation keeps it exhausted
+    const exhaustedEnv = setupScenario({
+        issueOverrides: { status: "In Progress" },
+        escalationOverrides: { escalationStatus: "exhausted", currentLevel: 2, nextEscalationAt: null },
+    });
+    const exhaustedRes = await reactivateIssueEscalation(exhaustedEnv.IssueModel._rows[0], {
+        IssueEscalationModel: exhaustedEnv.IssueEscalationModel,
+        EscalationRuleModel: exhaustedEnv.EscalationRuleModel,
+        EscalationAttemptModel: exhaustedEnv.EscalationAttemptModel,
+        now: reopenAt,
+    });
+    assert.equal(exhaustedRes.escalationStatus, "exhausted");
+});
+
+test("42. Resolved -> Reported reactivation via updateIssueStatus and admin updateIssue, plus rollback on sync failure", async (t) => {
+    const adminId = "507f1f77bcf86cd799439051";
+    const issueAId = "507f1f77bcf86cd799439052";
+    const issueBId = "507f1f77bcf86cd799439053";
+
+    const escStore = createInMemoryCollection({
+        uniqueKeys: [["issueId"]],
+        defaults: { currentLevel: 0, escalationEpoch: 1, history: [] },
+    });
+    const ruleStore = createInMemoryCollection();
+
+    await ruleStore.create({
+        _id: "rule-reopen",
+        category: "Water",
+        priority: "High",
+        isActive: true,
+        slaHours: 12,
+        escalationLevels: [{ level: 1, afterHours: 12, targetOfficeTypes: ["Ward Councillor"] }],
+    });
+
+    await escStore.create({
+        _id: "esc-ra",
+        issueId: issueAId,
+        ruleId: "rule-reopen",
+        currentLevel: 0,
+        dueAt: new Date("2026-12-01T12:00:00.000Z"),
+        nextEscalationAt: null,
+        escalationStatus: "resolved",
+        resolvedAt: new Date("2026-12-01T06:00:00.000Z"),
+        escalationEpoch: 1,
+        history: [],
+    });
+    await escStore.create({
+        _id: "esc-rb",
+        issueId: issueBId,
+        ruleId: "rule-reopen",
+        currentLevel: 0,
+        dueAt: new Date("2026-12-01T12:00:00.000Z"),
+        nextEscalationAt: null,
+        escalationStatus: "resolved",
+        resolvedAt: new Date("2026-12-01T06:00:00.000Z"),
+        escalationEpoch: 1,
+        history: [],
+    });
+
+    t.mock.method(IssueEscalation, "findOne", (q) => escStore.findOne(q));
+    t.mock.method(IssueEscalation, "findOneAndUpdate", (f, u, o) =>
+        escStore.findOneAndUpdate(f, u, o)
+    );
+    t.mock.method(EscalationRule, "findOne", (q) => ruleStore.findOne(q));
+    t.mock.method(Notification, "create", async () => ({ _id: "notif-reopen" }));
+
+    const docA = {
+        _id: issueAId,
+        title: "Resolved leak",
+        description: "desc",
+        category: "Water",
+        priority: "High",
+        status: "Resolved",
+        createdBy: adminId,
+        createdAt: new Date("2026-12-01T00:00:00.000Z"),
+        history: [{ status: "Resolved", changedAt: new Date("2026-12-01T06:00:00.000Z") }],
+        upvotes: [],
+        async save() {
+            return this;
+        },
+        toObject() {
+            return { ...this };
+        },
+    };
+    const docB = {
+        _id: issueBId,
+        title: "Admin reopen leak",
+        description: "desc",
+        category: "Water",
+        priority: "High",
+        status: "Resolved",
+        createdBy: adminId,
+        createdAt: new Date("2026-12-01T00:00:00.000Z"),
+        history: [{ status: "Resolved", changedAt: new Date("2026-12-01T06:00:00.000Z") }],
+        upvotes: [],
+        async save() {
+            return this;
+        },
+        async populate() {
+            return this;
+        },
+        toObject() {
+            return { ...this };
+        },
+    };
+
+    t.mock.method(Issue, "findById", async (id) =>
+        String(id) === issueAId ? docA : docB
+    );
+    t.mock.method(Issue, "findOne", async () => docB);
+
+    // 1. Reopen Resolved -> Reported via PATCH /api/issues/:id/status
+    const res1 = createMockRes();
+    await updateIssueStatus(
+        {
+            params: { id: issueAId },
+            user: { _id: adminId, role: "admin" },
+            body: { status: "Reported" },
+        },
+        res1
+    );
+    assert.equal(res1.statusCode, 200);
+    const escA = escStore._rows.find((r) => r.issueId === issueAId);
+    assert.equal(escA.escalationStatus, "active");
+    assert.equal(escA.escalationEpoch, 2);
+    assert.ok(escA.nextEscalationAt instanceof Date);
+
+    // 2. Reopen Resolved -> Reported via admin PATCH /api/issues/:id (updateIssue)
+    const res2 = createMockRes();
+    await updateIssue(
+        {
+            params: { id: issueBId },
+            user: { _id: adminId, role: "admin" },
+            body: { status: "Reported" },
+        },
+        res2
+    );
+    assert.equal(res2.statusCode, 200);
+    const escB = escStore._rows.find((r) => r.issueId === issueBId);
+    assert.equal(escB.escalationStatus, "active");
+    assert.equal(escB.escalationEpoch, 2);
+
+    // 3. Failed escalation sync reverts Issue.status and returns 500 rather than silent desync
+    t.mock.method(IssueEscalation, "findOneAndUpdate", async () => {
+        throw new Error("Simulated escalation sync outage");
+    });
+    const resErr = createMockRes();
+    await updateAdminIssueStatus(
+        { params: { id: issueAId }, body: { status: "Resolved" } },
+        resErr
+    );
+    assert.equal(resErr.statusCode, 500);
+    assert.equal(docA.status, "Reported");
+});
+
+test("43. Pre-resolution stale attempt cannot advance reopened escalation and preserves delivery_unknown pause", async () => {
+    const reopenTime = new Date("2026-12-10T12:00:00.000Z");
+    const env = setupScenario({
+        issueOverrides: { status: "Resolved" },
+        escalationOverrides: {
+            currentLevel: 1,
+            escalationStatus: "resolved",
+            resolvedAt: new Date("2026-12-01T18:00:00.000Z"),
+            nextEscalationAt: null,
+            escalationEpoch: 1,
+        },
+    });
+
+    // Uncommitted pre-resolution level-2 sent attempt (epoch 1)
+    await env.EscalationAttemptModel.create({
+        escalationId: "esc-1",
+        ruleId: "rule-1",
+        escalationEpoch: 1,
+        issueId: "issue-1",
+        level: 2,
+        officeType: "Municipal Officer",
+        representativeId: "rep-2",
+        recipientEmail: "muni@example.gov.in",
+        status: "sent",
+        sentAt: new Date("2026-12-01T17:59:00.000Z"),
+        gmailMessageId: "pre-resolve-level-2",
+        escalationCommitted: false,
+    });
+
+    env.IssueModel._rows[0].status = "In Progress";
+    const reactivated = await reactivateIssueEscalation(env.IssueModel._rows[0], {
+        IssueEscalationModel: env.IssueEscalationModel,
+        EscalationRuleModel: env.EscalationRuleModel,
+        EscalationAttemptModel: env.EscalationAttemptModel,
+        previousStatus: "Resolved",
+        now: reopenTime,
+    });
+    assert.equal(reactivated.escalationEpoch, 2);
+    assert.equal(reactivated.currentLevel, 1);
+
+    let emailsSent = 0;
+    await runAutomaticEscalationCycle({
+        ...env,
+        nowFn: () => new Date("2026-12-10T12:05:00.000Z"),
+        sendEmailFn: async () => {
+            emailsSent += 1;
+            return { id: "must-not-resend" };
+        },
+    });
+
+    assert.equal(emailsSent, 0);
+    assert.equal(env.EscalationAttemptModel._rows[0].escalationCommitted, true);
+    assert.equal(env.IssueEscalationModel._rows[0].currentLevel, 1);
+    assert.equal(env.IssueEscalationModel._rows[0].manualReconciliationRequired, true);
+
+    // Unresolved delivery_unknown preserves manualReconciliationRequired on reopen
+    const envUnknown = setupScenario({
+        issueOverrides: { status: "In Progress" },
+        escalationOverrides: {
+            currentLevel: 0,
+            escalationStatus: "resolved",
+            manualReconciliationRequired: false,
+            resolvedAt: new Date("2026-12-01T12:10:00.000Z"),
+        },
+    });
+    await envUnknown.EscalationAttemptModel.create({
+        escalationId: "esc-1",
+        ruleId: "rule-1",
+        escalationEpoch: 1,
+        issueId: "issue-1",
+        level: 1,
+        officeType: "Ward Councillor",
+        representativeId: "rep-1",
+        recipientEmail: "ward@example.gov.in",
+        status: "delivery_unknown",
+    });
+    const reopenedUnknown = await reactivateIssueEscalation(envUnknown.IssueModel._rows[0], {
+        IssueEscalationModel: envUnknown.IssueEscalationModel,
+        EscalationRuleModel: envUnknown.EscalationRuleModel,
+        EscalationAttemptModel: envUnknown.EscalationAttemptModel,
+        now: reopenTime,
+    });
+    assert.equal(reopenedUnknown.manualReconciliationRequired, true);
+});
+
+test("44. sendEmail classifies HTTP 408 and 5xx as deliveryOutcomeUnknown while keeping 401/403 retryable", async () => {
+    // HTTP 408 -> deliveryOutcomeUnknown: true, gmail_request_timeout
+    await assert.rejects(
+        () =>
+            sendEmail({
+                to: "official@example.gov.in",
+                subject: "SLA Escalation",
+                text: "Body",
+                gmailApi: {
+                    users: {
+                        messages: {
+                            send: async () => {
+                                const err = new Error("Request Timeout");
+                                err.response = { status: 408 };
+                                throw err;
+                            },
+                        },
+                    },
+                },
+            }),
+        (err) => err.code === "gmail_request_timeout" && err.deliveryOutcomeUnknown === true
+    );
+
+    // HTTP 401 -> oauth_authorization_failed, deliveryOutcomeUnknown: false
+    await assert.rejects(
+        () =>
+            sendEmail({
+                to: "official@example.gov.in",
+                subject: "SLA Escalation",
+                text: "Body",
+                gmailApi: {
+                    users: {
+                        messages: {
+                            send: async () => {
+                                const err = new Error("invalid_grant");
+                                err.response = { status: 401, data: { error: "invalid_grant" } };
+                                throw err;
+                            },
+                        },
+                    },
+                },
+            }),
+        (err) => err.code === "oauth_authorization_failed" && err.deliveryOutcomeUnknown === false
+    );
+
+    // HTTP 403 -> gmail_api_forbidden, deliveryOutcomeUnknown: false
+    await assert.rejects(
+        () =>
+            sendEmail({
+                to: "official@example.gov.in",
+                subject: "SLA Escalation",
+                text: "Body",
+                gmailApi: {
+                    users: {
+                        messages: {
+                            send: async () => {
+                                const err = new Error("Forbidden");
+                                err.response = { status: 403 };
+                                throw err;
+                            },
+                        },
+                    },
+                },
+            }),
+        (err) => err.code === "gmail_api_forbidden" && err.deliveryOutcomeUnknown === false
+    );
+});
+
+test("45. Late Gmail response resolving after timeout logs message ID safely without changing delivery_unknown", async (t) => {
+    const warnMessages = [];
+    t.mock.method(console, "warn", (...args) => warnMessages.push(args.join(" ")));
+
+    const env = setupScenario();
+    const now = new Date("2026-12-01T12:05:00.000Z");
+
+    let resolveLateSend;
+    const res = await processEscalationRecord(
+        deepClone(env.IssueEscalationModel._rows[0]),
+        now,
+        {
+            ...env,
+            nowFn: () => now,
+            sendTimeoutMs: 20,
+            attemptLeaseMs: 500,
+            heartbeatIntervalMs: 1000,
+            sendEmailFn: () =>
+                new Promise((resolve) => {
+                    resolveLateSend = () => resolve({ id: "late-gmail-id-789" });
+                }),
+        }
+    );
+
+    assert.equal(res.outcome, "delivery_unknown");
+    resolveLateSend();
+    await new Promise((resolve) => setTimeout(resolve, 15));
+
+    assert.equal(env.EscalationAttemptModel._rows[0].status, "delivery_unknown");
+    assert.equal(env.IssueEscalationModel._rows[0].manualReconciliationRequired, true);
+    assert.ok(
+        warnMessages.some((msg) => msg.includes("late-gmail-id-789") && msg.includes("delivery_unknown")),
+        `Expected diagnostic late Gmail warning log, got: ${JSON.stringify(warnMessages)}`
+    );
+
+    // Real sendEmail() when response resolves right after request signal aborted
+    const ac = new AbortController();
+    await assert.rejects(
+        () =>
+            sendEmail({
+                to: "official@example.gov.in",
+                subject: "SLA Escalation",
+                text: "Body",
+                signal: ac.signal,
+                gmailApi: {
+                    users: {
+                        messages: {
+                            send: async () => {
+                                ac.abort(new Error("aborted"));
+                                return { data: { id: "late-aborted-direct-456" } };
+                            },
+                        },
+                    },
+                },
+            }),
+        (err) =>
+            err.code === "gmail_request_timeout" &&
+            err.deliveryOutcomeUnknown === true &&
+            err.lateMessageId === "late-aborted-direct-456"
+    );
+});
+
+test("46. Category changed to missing rule cancels safely and later correction reactivates without reviving deleted issues", async () => {
+    const baseTime = new Date("2026-12-01T00:00:00.000Z");
+    const EscalationRuleModel = createInMemoryCollection({ uniqueKeys: [["category", "priority"]] });
+    const IssueEscalationModel = createInMemoryCollection({ uniqueKeys: [["issueId"]] });
+    const EscalationAttemptModel = createInMemoryCollection({ uniqueKeys: [["escalationId", "level"]] });
+
+    await EscalationRuleModel.create({
+        _id: "rule-road-high",
+        category: "Road",
+        priority: "High",
+        isActive: true,
+        slaHours: 12,
+        escalationLevels: [
+            { level: 1, afterHours: 12, targetOfficeTypes: ["Ward Councillor"] },
+            { level: 2, afterHours: 24, targetOfficeTypes: ["Municipal Officer"] },
+        ],
+    });
+
+    await IssueEscalationModel.create({
+        _id: "esc-recover",
+        issueId: "issue-recover",
+        ruleId: "rule-road-high",
+        currentLevel: 1,
+        dueAt: new Date("2026-12-01T12:00:00.000Z"),
+        nextEscalationAt: new Date("2026-12-02T00:00:00.000Z"),
+        escalationStatus: "escalated",
+        escalationEpoch: 1,
+        history: [{ level: 1, notificationStatus: "sent", reason: "Level 1 sent" }],
+    });
+
+    // Step 1: category changes to Garbage (no matching active rule) -> safely cancelled with statusReason
+    const cancelledDoc = await syncIssueEscalationOnMutation(
+        { _id: "issue-recover", category: "Garbage", priority: "High", status: "In Progress", createdAt: baseTime },
+        {
+            categoryChanged: true,
+            IssueEscalationModel,
+            EscalationRuleModel,
+            EscalationAttemptModel,
+            now: new Date("2026-12-01T14:00:00.000Z"),
+        }
+    );
+    assert.equal(cancelledDoc.escalationStatus, "cancelled");
+    assert.equal(cancelledDoc.statusReason, "no_matching_active_rule");
+    assert.equal(cancelledDoc.currentLevel, 1);
+
+    // Step 2: category corrected back to Road -> safely reactivates preserving currentLevel & history
+    const reactivated = await syncIssueEscalationOnMutation(
+        { _id: "issue-recover", category: "Road", priority: "High", status: "In Progress", createdAt: baseTime },
+        {
+            categoryChanged: true,
+            IssueEscalationModel,
+            EscalationRuleModel,
+            EscalationAttemptModel,
+            now: new Date("2026-12-01T15:00:00.000Z"),
+        }
+    );
+    assert.equal(reactivated.escalationStatus, "escalated");
+    assert.equal(reactivated.statusReason, null);
+    assert.equal(reactivated.currentLevel, 1);
+    assert.equal(reactivated.escalationEpoch, 2);
+    assert.equal(new Date(reactivated.nextEscalationAt).toISOString(), "2026-12-02T00:00:00.000Z");
+
+    // Step 3: issue deleted (statusReason: "issue_deleted") must NEVER reactivate on category update
+    await cancelIssueEscalation("issue-recover", { IssueEscalationModel, statusReason: "issue_deleted" });
+    const stayCancelled = await syncIssueEscalationOnMutation(
+        { _id: "issue-recover", category: "Road", priority: "High", status: "In Progress", createdAt: baseTime },
+        {
+            categoryChanged: true,
+            IssueEscalationModel,
+            EscalationRuleModel,
+            EscalationAttemptModel,
+            now: new Date("2026-12-01T16:00:00.000Z"),
+        }
+    );
+    assert.equal(stayCancelled.escalationStatus, "cancelled");
+});
+
+test("47. Bounded shutdown grace exits cleanly on hung Gmail request without falsely marking sending as failed", async () => {
+    const env = setupScenario();
+    let sendStartedResolve;
+    const sendStarted = new Promise((resolve) => {
+        sendStartedResolve = resolve;
+    });
+
+    const worker = await startAutomaticEscalationWorker({
+        ...env,
+        intervalMs: 60_000,
+        runOnStart: true,
+        shutdownGraceMs: 25,
+        sendTimeoutMs: 120,
+        attemptLeaseMs: 250,
+        sendEmailFn: ({ signal }) =>
+            new Promise((_, reject) => {
+                sendStartedResolve();
+                signal?.addEventListener?.("abort", () => reject(signal.reason), { once: true });
+            }),
+    });
+
+    await sendStarted;
+    let exitedWith = null;
+    let serverClosed = false;
+    let dbClosed = false;
+
+    const shutdown = createShutdownHandler({
+        getState: () => ({
+            escalationWorker: worker,
+            server: {
+                close(cb) {
+                    serverClosed = true;
+                    cb?.();
+                },
+            },
+        }),
+        mongooseInstance: {
+            connection: {
+                readyState: 1,
+                close: async () => {
+                    dbClosed = true;
+                },
+            },
+        },
+        exitFn: (code) => {
+            exitedWith = code;
+        },
+        workerGraceMs: 25,
+        shutdownGraceMs: 250,
+    });
+
+    await shutdown("SIGTERM");
+
+    assert.equal(exitedWith, 0);
+    assert.equal(serverClosed, true);
+    assert.equal(dbClosed, true);
+    assert.equal(env.EscalationAttemptModel._rows[0].status, "sending");
+    assert.notEqual(env.EscalationAttemptModel._rows[0].status, "failed");
+
+    // Allow short test sendTimeout timer to settle cleanly (transitions to delivery_unknown, never failed)
+    await new Promise((resolve) => setTimeout(resolve, 140));
+    assert.equal(env.EscalationAttemptModel._rows[0].status, "delivery_unknown");
 });

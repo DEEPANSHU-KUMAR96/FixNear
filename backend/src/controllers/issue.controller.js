@@ -7,6 +7,7 @@ import User from "../models/user.model.js";
 import {
     buildInitialSlaSchedule,
     cancelIssueEscalation,
+    reactivateIssueEscalation,
     resolveIssueEscalation,
     syncIssueEscalationOnMutation,
 } from "../services/escalation-sla.service.js";
@@ -93,8 +94,10 @@ const initializeIssueEscalation = async (issue) => {
             ruleId: rule._id,
             dueAt,
             nextEscalationAt: isResolved ? null : nextEscalationAt,
+            scheduleAnchorAt: issue.createdAt || new Date(),
+            escalationEpoch: 1,
             escalationStatus: isResolved ? "resolved" : "active",
-            ...(isResolved && { resolvedAt: new Date() }),
+            ...(isResolved && { resolvedAt: new Date(), statusReason: "issue_resolved" }),
         });
     } catch (error) {
         if (error?.code === 11000) {
@@ -398,8 +401,17 @@ export const updateIssue = async (req, res) => {
         const uploadedImage = await uploadImageFromRequest(req, res);
         if (uploadedImage === false) return;
 
-        const previousCategory = issue.category;
-        const previousPriority = issue.priority;
+        const previousSnapshot = {
+            title: issue.title,
+            description: issue.description,
+            category: issue.category,
+            location: issue.location,
+            priority: issue.priority,
+            status: issue.status,
+            geoLocation: issue.geoLocation,
+            representativeContext: issue.representativeContext,
+            image: issue.image,
+        };
 
         for (const field of allowedFields) {
             if (Object.hasOwn(updates, field)) {
@@ -407,8 +419,8 @@ export const updateIssue = async (req, res) => {
             }
         }
         const locationChanged = Object.hasOwn(updates, "location");
-        const categoryChanged = issue.category !== previousCategory;
-        const priorityChanged = issue.priority !== previousPriority;
+        const categoryChanged = issue.category !== previousSnapshot.category;
+        const priorityChanged = issue.priority !== previousSnapshot.priority;
         if (hasCoordinates) {
             issue.geoLocation = updatedGeoLocation || undefined;
         } else if (locationChanged) {
@@ -433,9 +445,27 @@ export const updateIssue = async (req, res) => {
             await syncIssueEscalationOnMutation(issue, {
                 categoryChanged,
                 priorityChanged,
+                previousStatus: previousSnapshot.status,
             });
         } catch (escalationErr) {
-            console.error("Failed to synchronize issue escalation on update:", escalationErr);
+            console.error(
+                `[EscalationSync] Failed to synchronize escalation on issue ${issue._id} update; reverting issue changes:`,
+                escalationErr
+            );
+            Object.assign(issue, previousSnapshot);
+            await issue.save().catch((rollbackErr) => {
+                console.error(
+                    `[EscalationSync] Critical: failed to revert issue ${issue._id} after SLA sync error:`,
+                    rollbackErr
+                );
+            });
+            const isScheduleError = escalationErr?.message?.includes("Escalation deadline");
+            return res.status(isScheduleError ? 400 : 500).json({
+                success: false,
+                message: isScheduleError
+                    ? escalationErr.message
+                    : "Failed to synchronize SLA escalation state for issue update",
+            });
         }
         return res.status(200).json({
             success: true,
@@ -523,6 +553,12 @@ export const updateIssueStatus = async (req, res) => {
             });
         }
 
+        const previousStatus = issue.status;
+        if (!Array.isArray(issue.history)) {
+            issue.history = [];
+        }
+        const previousHistoryLength = issue.history.length;
+
         issue.status = status;
 
         issue.history.push({
@@ -532,12 +568,29 @@ export const updateIssueStatus = async (req, res) => {
 
         await issue.save();
 
-        if (status === "Resolved") {
-            try {
+        try {
+            if (status === "Resolved") {
                 await resolveIssueEscalation(issue._id);
-            } catch (escalationErr) {
-                console.error("Failed to resolve issue escalation:", escalationErr);
+            } else if (previousStatus === "Resolved") {
+                await reactivateIssueEscalation(issue, { previousStatus });
             }
+        } catch (escalationErr) {
+            console.error(
+                `[EscalationSync] Failed synchronizing escalation for status update (${previousStatus} -> ${status}) on issue ${issue._id}; reverting status:`,
+                escalationErr
+            );
+            issue.status = previousStatus;
+            issue.history = issue.history.slice(0, previousHistoryLength);
+            await issue.save().catch((rollbackErr) => {
+                console.error(
+                    `[EscalationSync] Critical: failed reverting issue ${issue._id} status after SLA sync failure:`,
+                    rollbackErr
+                );
+            });
+            return res.status(500).json({
+                success: false,
+                message: "Failed to synchronize SLA escalation state; issue status change reverted",
+            });
         }
 
         if (issue.createdBy) {

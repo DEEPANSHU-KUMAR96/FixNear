@@ -121,12 +121,33 @@ const issueEscalationSchema = new mongoose.Schema(
             type: Date,
             default: null,
         },
+
+        escalationEpoch: {
+            type: Number,
+            default: 1,
+            min: 1,
+        },
+
+        scheduleAnchorAt: {
+            type: Date,
+            default: null,
+        },
+
+        statusReason: {
+            type: String,
+            trim: true,
+            maxlength: 500,
+            default: null,
+        },
     },
     { timestamps: true }
 );
 
 issueEscalationSchema.index(
     { escalationStatus: 1, nextEscalationAt: 1 }
+);
+issueEscalationSchema.index(
+    { escalationStatus: 1, dueAt: 1, _id: 1 }
 );
 issueEscalationSchema.index(
     {

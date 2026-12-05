@@ -12,14 +12,21 @@ import { sendEmail } from "../services/email.service.js";
 import {
     calculateNextEscalationAt,
     getNextEscalationLevel,
+    syncIssueEscalationOnMutation,
 } from "../services/escalation-sla.service.js";
 import { lookupRepresentativesForPoint } from "../services/representative-mapping.service.js";
 
+const parsePositiveIntEnv = (value, fallback) => {
+    const parsed = Number(value);
+    return Number.isFinite(parsed) && parsed > 0 ? parsed : fallback;
+};
+
 const LOCK_NAME = "automatic-escalation-worker";
 const DEFAULT_INTERVAL_MS = 60 * 1000;
-const LOCK_LEASE_MS = 2 * 60 * 1000;
-const ATTEMPT_LEASE_MS = 2 * 60 * 1000;
-const DEFAULT_SEND_TIMEOUT_MS = 30 * 1000;
+const LOCK_LEASE_MS = parsePositiveIntEnv(process.env.ESCALATION_LOCK_LEASE_MS, 45 * 1000);
+const ATTEMPT_LEASE_MS = parsePositiveIntEnv(process.env.ESCALATION_ATTEMPT_LEASE_MS, 45 * 1000);
+const DEFAULT_SEND_TIMEOUT_MS = parsePositiveIntEnv(process.env.ESCALATION_SEND_TIMEOUT_MS, 15 * 1000);
+const DEFAULT_SHUTDOWN_GRACE_MS = parsePositiveIntEnv(process.env.ESCALATION_SHUTDOWN_GRACE_MS, 8 * 1000);
 const DEFAULT_RETRY_BASE_MS = 5 * 60 * 1000;
 const MAX_RETRY_BACKOFF_MS = 60 * 60 * 1000;
 const DEFAULT_PAGE_SIZE = 50;
@@ -34,10 +41,23 @@ const REQUIRED_WORKER_INDEXES = [
         keys: [["escalationId", 1], ["level", 1]],
     },
     {
+        label: "EscalationAttempt",
+        modelKey: "EscalationAttemptModel",
+        unique: false,
+        keys: [["status", 1], ["escalationCommitted", 1]],
+    },
+    {
         label: "WorkerLock",
         modelKey: "WorkerLockModel",
         unique: true,
         keys: [["name", 1]],
+    },
+    {
+        label: "WorkerLock",
+        modelKey: "WorkerLockModel",
+        unique: false,
+        expireAfterSeconds: 0,
+        keys: [["expiresAt", 1]],
     },
     {
         label: "IssueEscalation",
@@ -55,6 +75,22 @@ const REQUIRED_WORKER_INDEXES = [
             ["nextRetryAt", 1],
             ["nextEscalationAt", 1],
         ],
+    },
+    {
+        label: "IssueEscalation",
+        modelKey: "IssueEscalationModel",
+        unique: false,
+        keys: [
+            ["escalationStatus", 1],
+            ["dueAt", 1],
+            ["_id", 1],
+        ],
+    },
+    {
+        label: "EscalationRule",
+        modelKey: "EscalationRuleModel",
+        unique: true,
+        keys: [["category", 1], ["priority", 1]],
     },
 ];
 
@@ -74,6 +110,22 @@ const execLean = (queryOrValue) =>
     queryOrValue && typeof queryOrValue.lean === "function"
         ? queryOrValue.lean()
         : queryOrValue;
+
+const getEscalationEpoch = (doc) =>
+    Number.isInteger(doc?.escalationEpoch) && doc.escalationEpoch >= 1
+        ? doc.escalationEpoch
+        : 1;
+
+const buildEpochClause = (expectedEpoch) =>
+    expectedEpoch === 1
+        ? {
+            $or: [
+                { escalationEpoch: 1 },
+                { escalationEpoch: { $exists: false } },
+                { escalationEpoch: null },
+            ],
+        }
+        : { escalationEpoch: expectedEpoch };
 
 const resolveWorkerDeps = (deps = {}) => {
     const lockLeaseMs = deps.lockLeaseMs ?? LOCK_LEASE_MS;
@@ -95,8 +147,10 @@ const resolveWorkerDeps = (deps = {}) => {
         heartbeatIntervalMs:
             deps.heartbeatIntervalMs ?? Math.max(1000, Math.floor(minLeaseMs / 3)),
         sendTimeoutMs: deps.sendTimeoutMs ?? DEFAULT_SEND_TIMEOUT_MS,
+        shutdownGraceMs: deps.shutdownGraceMs ?? DEFAULT_SHUTDOWN_GRACE_MS,
         retryBaseMs: deps.retryBaseMs ?? DEFAULT_RETRY_BASE_MS,
         shouldStopFn: deps.shouldStopFn || (() => false),
+        isLockLostFn: deps.isLockLostFn || (() => false),
         ownerId: deps.ownerId,
     };
 };
@@ -496,8 +550,17 @@ const sendEscalationEmailWithTimeout = async ({
             }, sendTimeoutMs);
         });
 
-        // Prevent unhandled late rejection if transport rejects after timeout fired
-        sendPromise.catch(() => {});
+        // Capture late response diagnostics without altering already-recorded delivery_unknown state
+        sendPromise.then(
+            (lateResult) => {
+                if (timedOut) {
+                    console.warn(
+                        `[EscalationWorker] Late Gmail response arrived after ${sendTimeoutMs}ms timeout for ${payload?.to || "recipient"} (gmailMessageId=${lateResult?.id || "none"}); kept delivery_unknown intact for manual reconciliation.`
+                    );
+                }
+            },
+            () => {}
+        );
 
         return await Promise.race([sendPromise, timeoutPromise]);
     } catch (error) {
@@ -643,34 +706,89 @@ export const reconcileSentAttempt = async (
     }
 
     const latestRule =
-        rule && String(rule._id) === String(latestEscalation.ruleId)
-            ? rule
-            : await execLean(EscalationRuleModel.findById(latestEscalation.ruleId));
+        latestEscalation.ruleId
+            ? await execLean(EscalationRuleModel.findById(latestEscalation.ruleId))
+            : null;
 
-    if (!latestRule) {
-        console.error(
-            `[EscalationWorker] Cannot reconcile sent attempt ${sentAttempt._id}: escalation rule ${latestEscalation.ruleId} not found.`
+    const latestEpoch = getEscalationEpoch(latestEscalation);
+    const attemptEpoch = getEscalationEpoch(sentAttempt);
+    const expectedAttemptRuleId = sentAttempt.ruleId || rule?._id || null;
+    const ruleIdMismatch =
+        Boolean(expectedAttemptRuleId) &&
+        String(expectedAttemptRuleId) !== String(latestEscalation.ruleId);
+
+    if (
+        !latestRule ||
+        latestRule.category !== latestIssue.category ||
+        latestRule.priority !== latestIssue.priority ||
+        ruleIdMismatch ||
+        (sentAttempt.escalationEpoch != null && attemptEpoch !== latestEpoch)
+    ) {
+        const staleReason =
+            sentAttempt.escalationEpoch != null && attemptEpoch !== latestEpoch
+                ? `Ignored stale sent attempt at Level ${sentAttempt.level} from prior epoch ${attemptEpoch} (current epoch ${latestEpoch}); manual review required before re-escalating.`
+                : `Ignored stale sent attempt at Level ${sentAttempt.level} from superseded/missing rule ${expectedAttemptRuleId || latestEscalation.ruleId}; manual review required before advancing.`;
+
+        await EscalationAttemptModel.updateOne(
+            { _id: sentAttempt._id, escalationCommitted: false },
+            { $set: { escalationCommitted: true, committedAt: effectiveNow } }
         );
-        return { outcome: "sent_commit_pending_reconciliation" };
+        await recordEscalationOutcome(
+            latestEscalation,
+            {
+                level: sentAttempt.level,
+                officeType: sentAttempt.officeType || null,
+                representativeId: sentAttempt.representativeId || null,
+                reason: staleReason,
+                notificationStatus: "pending",
+                nextRetryAt: null,
+                manualReconciliationRequired: true,
+                now: effectiveNow,
+            },
+            IssueEscalationModel
+        );
+        console.warn(
+            `[EscalationWorker] ${staleReason} (issue ${latestIssue._id}, attempt ${sentAttempt._id})`
+        );
+        return {
+            outcome:
+                sentAttempt.escalationEpoch != null && attemptEpoch !== latestEpoch
+                    ? "skipped_stale_epoch_mismatch"
+                    : "skipped_stale_rule_mismatch",
+        };
     }
 
-    const effectiveNextLevel =
-        nextLevel && nextLevel.level === sentAttempt.level
-            ? nextLevel
-            : getNextEscalationLevel({
-                escalationLevels: latestRule.escalationLevels,
-                currentLevel: latestEscalation.currentLevel,
-            });
+    const effectiveNextLevel = getNextEscalationLevel({
+        escalationLevels: latestRule.escalationLevels,
+        currentLevel: latestEscalation.currentLevel,
+    });
 
     if (!effectiveNextLevel || effectiveNextLevel.level !== sentAttempt.level) {
-        console.warn(
-            `[EscalationWorker] Skipping stale sent attempt ${sentAttempt._id}: level ${sentAttempt.level} no longer matches next eligible level for issue ${latestIssue._id}.`
+        const levelMismatchReason = `Ignored stale sent attempt at Level ${sentAttempt.level}: level no longer matches next eligible level for issue ${latestIssue._id}; manual review required.`;
+        await EscalationAttemptModel.updateOne(
+            { _id: sentAttempt._id, escalationCommitted: false },
+            { $set: { escalationCommitted: true, committedAt: effectiveNow } }
         );
+        await recordEscalationOutcome(
+            latestEscalation,
+            {
+                level: sentAttempt.level,
+                officeType: sentAttempt.officeType || null,
+                representativeId: sentAttempt.representativeId || null,
+                reason: levelMismatchReason,
+                notificationStatus: "pending",
+                nextRetryAt: null,
+                manualReconciliationRequired: true,
+                now: effectiveNow,
+            },
+            IssueEscalationModel
+        );
+        console.warn(`[EscalationWorker] ${levelMismatchReason}`);
         return { outcome: "skipped_stale_level_mismatch" };
     }
 
     const followingEscalationAt = calculateNextEscalationAt({
-        createdAt: latestIssue.createdAt,
+        createdAt: latestEscalation.scheduleAnchorAt || latestIssue.createdAt,
         escalationLevels: latestRule.escalationLevels,
         currentLevel: sentAttempt.level,
     });
@@ -692,8 +810,10 @@ export const reconcileSentAttempt = async (
         updatedEscalation = await IssueEscalationModel.findOneAndUpdate(
             {
                 _id: latestEscalation._id,
+                ruleId: latestEscalation.ruleId,
                 escalationStatus: { $in: ACTIVE_ESCALATION_STATUSES },
                 currentLevel: { $lt: sentAttempt.level },
+                ...buildEpochClause(latestEpoch),
             },
             {
                 $set: {
@@ -821,6 +941,28 @@ const inspectExistingAttempt = async (
             );
             return { action: "done", result: reconciled };
         }
+        const staleRuleOrEpochConflict =
+            (existing.ruleId && String(existing.ruleId) !== String(rule._id)) ||
+            (existing.escalationEpoch != null &&
+                getEscalationEpoch(existing) !== getEscalationEpoch(escalation));
+        if (staleRuleOrEpochConflict) {
+            await recordEscalationOutcome(
+                escalation,
+                {
+                    level: nextLevel.level,
+                    officeType: existing.officeType || null,
+                    representativeId: existing.representativeId || null,
+                    reason:
+                        `Level ${nextLevel.level} already has a sent attempt from an earlier rule or epoch; paused to prevent duplicate email or silent skip.`,
+                    notificationStatus: "pending",
+                    nextRetryAt: null,
+                    manualReconciliationRequired: true,
+                    now,
+                },
+                IssueEscalationModel
+            );
+            return { action: "done", result: { outcome: "skipped_stale_attempt_conflict" } };
+        }
         return { action: "done", result: { outcome: "skipped_already_sent" } };
     }
 
@@ -870,8 +1012,14 @@ const inspectExistingAttempt = async (
         }
     }
 
+    const sameRule =
+        !existing.ruleId || String(existing.ruleId) === String(rule._id);
+    const sameEpoch = getEscalationEpoch(existing) === getEscalationEpoch(escalation);
+
     if (
         existing.status === "failed" &&
+        sameRule &&
+        sameEpoch &&
         existing.nextRetryAt &&
         new Date(existing.nextRetryAt) > now
     ) {
@@ -891,7 +1039,11 @@ const inspectExistingAttempt = async (
         return { action: "done", result: { outcome: "skipped_retry_backoff" } };
     }
 
-    return { action: "proceed", existing };
+    return {
+        action: "proceed",
+        existing,
+        resetAttemptCount: existing.status === "failed" && (!sameRule || !sameEpoch),
+    };
 };
 
 const reserveEscalationAttempt = async (
@@ -901,10 +1053,13 @@ const reserveEscalationAttempt = async (
     const { EscalationAttemptModel, attemptLeaseMs, nowFn } = deps;
     const reserveNow = nowFn();
     const leaseExpiresAt = new Date(reserveNow.getTime() + attemptLeaseMs);
+    const currentEpoch = getEscalationEpoch(escalation);
 
     try {
         const created = await EscalationAttemptModel.create({
             escalationId: escalation._id,
+            ruleId: rule._id,
+            escalationEpoch: currentEpoch,
             issueId: issue._id,
             level: nextLevel.level,
             officeType: selected.representative.officeType,
@@ -957,6 +1112,8 @@ const reserveEscalationAttempt = async (
             },
             {
                 $set: {
+                    ruleId: rule._id,
+                    escalationEpoch: currentEpoch,
                     ownerId,
                     leaseExpiresAt: reclaimedLeaseUntil,
                     reservedAt: reclaimNow,
@@ -977,26 +1134,33 @@ const reserveEscalationAttempt = async (
     if (existing.status === "failed") {
         const retryNow = nowFn();
         const retryLeaseUntil = new Date(retryNow.getTime() + attemptLeaseMs);
+        const enforceRetryDelay = !inspection.resetAttemptCount;
         const reclaimed = await EscalationAttemptModel.findOneAndUpdate(
             {
                 _id: existing._id,
                 status: "failed",
                 ownerId: existing.ownerId ?? null,
-                $or: [{ nextRetryAt: null }, { nextRetryAt: { $lte: retryNow } }],
+                ...(enforceRetryDelay && {
+                    $or: [{ nextRetryAt: null }, { nextRetryAt: { $lte: retryNow } }],
+                }),
             },
             {
                 $set: {
                     status: "reserved",
+                    ruleId: rule._id,
+                    escalationEpoch: currentEpoch,
                     ownerId,
                     leaseExpiresAt: retryLeaseUntil,
                     reservedAt: retryNow,
+                    nextRetryAt: null,
                     officeType: selected.representative.officeType,
                     representativeId: selected.representative.id,
                     recipientEmail: selected.email,
                     errorCode: null,
                     errorMessage: null,
+                    ...(inspection.resetAttemptCount && { attemptCount: 1 }),
                 },
-                $inc: { attemptCount: 1 },
+                ...(!inspection.resetAttemptCount && { $inc: { attemptCount: 1 } }),
             },
             { returnDocument: "after", runValidators: true }
         );
@@ -1027,9 +1191,14 @@ export const processEscalationRecord = async (
         sendTimeoutMs,
         retryBaseMs,
         shouldStopFn,
+        isLockLostFn,
     } = deps;
     const now = nowArg || deps.nowFn();
     const ownerId = deps.ownerId || createOwnerId();
+
+    if (isLockLostFn()) {
+        return { outcome: "skipped_lock_lost" };
+    }
 
     if (
         !escalation ||
@@ -1067,7 +1236,58 @@ export const processEscalationRecord = async (
         rule.priority !== issue.priority
     ) {
         console.warn(
-            `[EscalationWorker] Skipping escalation ${escalation._id}: rule ${escalation.ruleId} is missing, inactive, or does not match issue ${issue._id}.`
+            `[EscalationWorker] Escalation ${escalation._id} rule ${escalation.ruleId} is missing, inactive, or does not match issue ${issue._id}; attempting rule resync.`
+        );
+        try {
+            if (typeof EscalationRuleModel?.findOne === "function") {
+                const resynced = await syncIssueEscalationOnMutation(issue, {
+                    forceRuleSync: true,
+                    IssueEscalationModel,
+                    EscalationRuleModel,
+                    EscalationAttemptModel,
+                    now,
+                });
+                if (resynced?.escalationStatus === "cancelled") {
+                    return { outcome: "cancelled_missing_rule" };
+                }
+                if (resynced?.escalationStatus === "exhausted") {
+                    return { outcome: "exhausted" };
+                }
+                if (
+                    resynced &&
+                    resynced.ruleId &&
+                    String(resynced.ruleId) !== String(escalation.ruleId)
+                ) {
+                    return { outcome: "resynced_rule" };
+                }
+            }
+        } catch (resyncError) {
+            console.error(
+                `[EscalationWorker] Failed resyncing rule for escalation ${escalation._id}:`,
+                resyncError
+            );
+        }
+
+        const invalidBackoffAt = new Date(
+            deps.nowFn().getTime() +
+                computeRetryDelayMs(
+                    countConsecutiveFailuresForLevel(
+                        escalation.history,
+                        escalation.currentLevel || 0
+                    ) + 1,
+                    retryBaseMs
+                )
+        );
+        await recordEscalationOutcome(
+            escalation,
+            {
+                level: escalation.currentLevel || 0,
+                reason: `Escalation rule ${escalation.ruleId} unavailable or mismatched; backed off cleanly`,
+                notificationStatus: "failed",
+                nextRetryAt: invalidBackoffAt,
+                now: deps.nowFn(),
+            },
+            IssueEscalationModel
         );
         return { outcome: "skipped_invalid_rule" };
     }
@@ -1082,6 +1302,27 @@ export const processEscalationRecord = async (
         console.error(
             `[EscalationWorker] Invalid escalation rule configuration for rule ${rule._id} (issue ${issue._id}):`,
             error
+        );
+        const configBackoffAt = new Date(
+            deps.nowFn().getTime() +
+                computeRetryDelayMs(
+                    countConsecutiveFailuresForLevel(
+                        escalation.history,
+                        escalation.currentLevel || 0
+                    ) + 1,
+                    retryBaseMs
+                )
+        );
+        await recordEscalationOutcome(
+            escalation,
+            {
+                level: escalation.currentLevel || 0,
+                reason: `Invalid escalation level configuration for rule ${rule._id}; backed off safely`,
+                notificationStatus: "failed",
+                nextRetryAt: configBackoffAt,
+                now: deps.nowFn(),
+            },
+            IssueEscalationModel
         );
         return { outcome: "skipped_invalid_level_config" };
     }
@@ -1214,20 +1455,36 @@ export const processEscalationRecord = async (
     if (shouldStopFn()) {
         return { outcome: "skipped_shutting_down" };
     }
+    if (isLockLostFn()) {
+        return { outcome: "skipped_lock_lost" };
+    }
 
-    // Re-verify issue & escalation state right before reserving attempt
-    const [freshIssue, freshEscalation] = await Promise.all([
-        execLean(IssueModel.findById(issue._id).select("status")),
+    const expectedEpoch = getEscalationEpoch(escalation);
+
+    // Re-verify issue, escalation, epoch, and rule consistency right before reserving attempt
+    const [freshIssue, freshEscalation, freshRule] = await Promise.all([
+        execLean(IssueModel.findById(issue._id).select("status category priority")),
         execLean(
             IssueEscalationModel.findOne({
                 _id: escalation._id,
+                ruleId: escalation.ruleId,
                 escalationStatus: { $in: ACTIVE_ESCALATION_STATUSES },
                 currentLevel: escalation.currentLevel,
-            }).select("_id")
+                ...buildEpochClause(expectedEpoch),
+            }).select("_id ruleId")
         ),
+        execLean(EscalationRuleModel.findById(escalation.ruleId)),
     ]);
 
-    if (!freshIssue || freshIssue.status === "Resolved" || !freshEscalation) {
+    if (
+        !freshIssue ||
+        freshIssue.status === "Resolved" ||
+        !freshEscalation ||
+        !freshRule ||
+        freshRule.isActive !== true ||
+        freshIssue.category !== freshRule.category ||
+        freshIssue.priority !== freshRule.priority
+    ) {
         if (freshIssue?.status === "Resolved") {
             await reconcileResolvedEscalation(escalation._id, deps.nowFn(), IssueEscalationModel);
             return { outcome: "reconciled_resolved" };
@@ -1245,20 +1502,41 @@ export const processEscalationRecord = async (
 
     const reservedAttempt = reservation.attempt;
 
-    if (shouldStopFn()) {
+    if (shouldStopFn() || isLockLostFn()) {
         await EscalationAttemptModel.deleteOne({
             _id: reservedAttempt._id,
             status: "reserved",
             ownerId,
         });
-        return { outcome: "skipped_shutting_down" };
+        return {
+            outcome: shouldStopFn() ? "skipped_shutting_down" : "skipped_lock_lost",
+        };
     }
 
-    // Re-check issue status immediately before entering sending state
-    const issueRightBeforeSend = await execLean(
-        IssueModel.findById(issue._id).select("status")
-    );
-    if (!issueRightBeforeSend || issueRightBeforeSend.status === "Resolved") {
+    // Re-check issue, escalation, rule, and epoch immediately before entering sending state
+    const [issueRightBeforeSend, escRightBeforeSend, ruleRightBeforeSend] = await Promise.all([
+        execLean(IssueModel.findById(issue._id).select("status category priority")),
+        execLean(
+            IssueEscalationModel.findOne({
+                _id: escalation._id,
+                ruleId: escalation.ruleId,
+                escalationStatus: { $in: ACTIVE_ESCALATION_STATUSES },
+                currentLevel: escalation.currentLevel,
+                ...buildEpochClause(expectedEpoch),
+            }).select("_id ruleId")
+        ),
+        execLean(EscalationRuleModel.findById(escalation.ruleId)),
+    ]);
+
+    if (
+        !issueRightBeforeSend ||
+        issueRightBeforeSend.status === "Resolved" ||
+        !escRightBeforeSend ||
+        !ruleRightBeforeSend ||
+        ruleRightBeforeSend.isActive !== true ||
+        issueRightBeforeSend.category !== ruleRightBeforeSend.category ||
+        issueRightBeforeSend.priority !== ruleRightBeforeSend.priority
+    ) {
         await EscalationAttemptModel.deleteOne({
             _id: reservedAttempt._id,
             status: "reserved",
@@ -1354,10 +1632,47 @@ export const processEscalationRecord = async (
         const failNow = deps.nowFn();
 
         if (attemptLeaseLost) {
-            console.error(
-                `[EscalationWorker] Lost ownership of attempt ${sendingAttempt._id} during email send; leaving foreign state untouched.`
+            const lostAttempt = await EscalationAttemptModel.findOneAndUpdate(
+                { _id: sendingAttempt._id, status: "sending", ownerId },
+                {
+                    $set: {
+                        status: "delivery_unknown",
+                        ownerId: null,
+                        leaseExpiresAt: null,
+                        nextRetryAt: null,
+                        errorCode: "attempt_lease_lost",
+                        errorMessage:
+                            "Attempt lease heartbeat failed while Gmail send was in flight; manual reconciliation required.",
+                    },
+                },
+                { returnDocument: "after", runValidators: true }
             );
-            return { outcome: "skipped_attempt_lost_ownership" };
+            if (!lostAttempt) {
+                console.error(
+                    `[EscalationWorker] Lost ownership of attempt ${sendingAttempt._id} during email send; leaving foreign state untouched.`
+                );
+                return { outcome: "skipped_attempt_lost_ownership" };
+            }
+
+            await recordEscalationOutcome(
+                escalation,
+                {
+                    level: nextLevel.level,
+                    officeType: selected.representative.officeType,
+                    representativeId: selected.representative.id,
+                    reason:
+                        "Attempt lease heartbeat lost while Gmail send was in flight (delivery_unknown); halted automatic retry pending manual reconciliation",
+                    notificationStatus: "pending",
+                    nextRetryAt: null,
+                    manualReconciliationRequired: true,
+                    now: failNow,
+                },
+                IssueEscalationModel
+            );
+            console.error(
+                `[EscalationWorker] Attempt lease lost for attempt ${sendingAttempt._id} (issue ${issue._id}); marked delivery_unknown and halted retries.`
+            );
+            return { outcome: "delivery_unknown" };
         }
 
         const outcomeUnknown = error?.deliveryOutcomeUnknown === true;
@@ -1586,22 +1901,16 @@ const reconcilePendingSentAttempts = async (deps, lockState = { lost: false }) =
                 continue;
             }
 
-            const rule = await execLean(EscalationRuleModel.findById(escalation.ruleId));
-            if (
-                !rule ||
-                rule.category !== issue.category ||
-                rule.priority !== issue.priority
-            ) {
-                continue;
-            }
-
-            const targetLevel = getNextEscalationLevel({
-                escalationLevels: rule.escalationLevels,
-                currentLevel: escalation.currentLevel,
-            });
-            if (!targetLevel || targetLevel.level !== attempt.level) {
-                continue;
-            }
+            const rule = escalation.ruleId
+                ? await execLean(EscalationRuleModel.findById(escalation.ruleId))
+                : null;
+            const targetLevel =
+                rule && Array.isArray(rule.escalationLevels)
+                    ? getNextEscalationLevel({
+                        escalationLevels: rule.escalationLevels,
+                        currentLevel: escalation.currentLevel,
+                    })
+                    : null;
 
             await reconcileSentAttempt(
                 { escalation, issue, rule, nextLevel: targetLevel, sentAttempt: attempt, now },
@@ -1619,12 +1928,23 @@ const reconcilePendingSentAttempts = async (deps, lockState = { lost: false }) =
 const formatIndexKeys = (keys) =>
     `{ ${keys.map(([field, dir]) => `${field}: ${dir}`).join(", ")} }`;
 
-const hasExactIndex = (indexes, expectedKeys, requireUnique = true) => {
+const hasExactIndex = (
+    indexes,
+    expectedKeys,
+    requireUnique = true,
+    expireAfterSeconds = undefined
+) => {
     if (!Array.isArray(indexes)) {
         return false;
     }
     return indexes.some((indexSpec) => {
-        if ((requireUnique && indexSpec?.unique !== true) || !indexSpec?.key || typeof indexSpec.key !== "object") {
+        if (
+            (requireUnique && indexSpec?.unique !== true) ||
+            (expireAfterSeconds !== undefined &&
+                indexSpec?.expireAfterSeconds !== expireAfterSeconds) ||
+            !indexSpec?.key ||
+            typeof indexSpec.key !== "object"
+        ) {
             return false;
         }
         const keyEntries = Object.entries(indexSpec.key);
@@ -1667,7 +1987,8 @@ export const ensureEscalationWorkerIndexes = async (customDeps = {}) => {
     const usingCustomModels = Boolean(
         customDeps.EscalationAttemptModel ||
         customDeps.WorkerLockModel ||
-        customDeps.IssueEscalationModel
+        customDeps.IssueEscalationModel ||
+        customDeps.EscalationRuleModel
     );
 
     if (!usingCustomModels && mongooseInstance.connection.readyState !== 1) {
@@ -1685,9 +2006,18 @@ export const ensureEscalationWorkerIndexes = async (customDeps = {}) => {
             throw new Error(`[EscalationWorker] Missing required model: ${spec.label}`);
         }
 
-        const indexLabel = spec.unique ? "unique index" : "index";
+        const indexLabel = spec.unique
+            ? "unique index"
+            : spec.expireAfterSeconds !== undefined
+                ? "TTL index"
+                : "index";
         let indexes = verifiedIndexes[spec.label] || (await readCollectionIndexes(Model));
-        let verified = hasExactIndex(indexes, spec.keys, spec.unique);
+        let verified = hasExactIndex(
+            indexes,
+            spec.keys,
+            spec.unique,
+            spec.expireAfterSeconds
+        );
 
         if (!verified) {
             if (isAutoIndexDisabled(Model, mongooseInstance)) {
@@ -1708,7 +2038,12 @@ export const ensureEscalationWorkerIndexes = async (customDeps = {}) => {
                 indexes = await readCollectionIndexes(Model);
             }
 
-            verified = hasExactIndex(indexes, spec.keys, spec.unique);
+            verified = hasExactIndex(
+                indexes,
+                spec.keys,
+                spec.unique,
+                spec.expireAfterSeconds
+            );
         }
 
         if (!verified) {
@@ -1892,11 +2227,15 @@ export const runAutomaticEscalationCycle = async (
         isCycleRunningLocally = true;
     }
     const ownerId = deps.ownerId || createOwnerId();
-    const depsWithOwner = { ...deps, ownerId };
+    const lockState = { lost: false };
+    const depsWithOwner = {
+        ...deps,
+        ownerId,
+        isLockLostFn: () => lockState.lost || Boolean(deps.isLockLostFn?.()),
+    };
 
     const executeCycle = async () => {
         let lockAcquired = false;
-        const lockState = { lost: false };
         let lockHeartbeat = null;
 
         try {
@@ -2064,6 +2403,7 @@ export const runAutomaticEscalationCycle = async (
 export const startAutomaticEscalationWorker = async ({
     intervalMs = DEFAULT_INTERVAL_MS,
     runOnStart = false,
+    shutdownGraceMs = DEFAULT_SHUTDOWN_GRACE_MS,
     ...customDeps
 } = {}) => {
     if (isWorkerDisabled()) {
@@ -2080,7 +2420,7 @@ export const startAutomaticEscalationWorker = async ({
 
     await ensureEscalationWorkerIndexes(customDeps);
 
-    const stop = () => {
+    const stop = ({ graceMs = shutdownGraceMs } = {}) => {
         if (controller.stopPromise) {
             return controller.stopPromise;
         }
@@ -2090,13 +2430,34 @@ export const startAutomaticEscalationWorker = async ({
             controller.timer = null;
         }
         controller.stopPromise = (async () => {
-            if (controller.activeCycle) {
-                await controller.activeCycle.catch(() => {});
-            }
-            if (activeCyclePromise) {
-                await activeCyclePromise.catch(() => {});
+            const waitForCycles = Promise.all([
+                controller.activeCycle ? controller.activeCycle.catch(() => {}) : Promise.resolve(),
+                activeCyclePromise ? activeCyclePromise.catch(() => {}) : Promise.resolve(),
+            ]);
+
+            if (Number.isFinite(graceMs) && graceMs > 0) {
+                let graceTimer;
+                const finishedInGrace = await Promise.race([
+                    waitForCycles.then(() => true),
+                    new Promise((resolve) => {
+                        graceTimer = setTimeout(() => resolve(false), graceMs);
+                        graceTimer.unref?.();
+                    }),
+                ]);
+                if (graceTimer) {
+                    clearTimeout(graceTimer);
+                }
+                if (!finishedInGrace) {
+                    console.warn(
+                        `[EscalationWorker] Shutdown grace period (${graceMs}ms) elapsed while an escalation cycle remained in flight; leaving any ambiguous sending attempt for safe delivery_unknown recovery.`
+                    );
+                    return { timedOut: true };
+                }
+            } else {
+                await waitForCycles;
             }
             console.info("[EscalationWorker] Stopped gracefully.");
+            return { timedOut: false };
         })();
         return controller.stopPromise;
     };

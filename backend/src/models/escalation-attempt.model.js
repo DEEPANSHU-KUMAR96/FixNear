@@ -7,6 +7,16 @@ const escalationAttemptSchema = new mongoose.Schema(
             ref: "IssueEscalation",
             required: true,
         },
+        ruleId: {
+            type: mongoose.Schema.Types.ObjectId,
+            ref: "EscalationRule",
+            default: null,
+        },
+        escalationEpoch: {
+            type: Number,
+            default: 1,
+            min: 1,
+        },
         issueId: {
             type: mongoose.Schema.Types.ObjectId,
             ref: "Issue",

@@ -1,4 +1,6 @@
 
+import mongoose from "mongoose";
+import EscalationAttempt from "../models/escalation-attempt.model.js";
 import EscalationRule from "../models/escalation-rule.model.js";
 import IssueEscalation from "../models/issue-escalation.model.js";
 
@@ -11,6 +13,53 @@ const execLean = (queryOrValue) =>
     queryOrValue && typeof queryOrValue.lean === "function"
         ? queryOrValue.lean()
         : queryOrValue;
+
+const getEscalationEpoch = (doc) =>
+    Number.isInteger(doc?.escalationEpoch) && doc.escalationEpoch >= 1
+        ? doc.escalationEpoch
+        : 1;
+
+const resolveAttemptModel = (customModel) => {
+    if (customModel) {
+        return customModel;
+    }
+    return mongoose.connection.readyState === 1 ? EscalationAttempt : null;
+};
+
+const hasUnresolvedAmbiguousAttempt = async (
+    escalationId,
+    customAttemptModel = null
+) => {
+    const attemptModel = resolveAttemptModel(customAttemptModel);
+    if (!escalationId || typeof attemptModel?.findOne !== "function") {
+        return false;
+    }
+    const existing = await execLean(
+        attemptModel.findOne({
+            escalationId,
+            status: { $in: ["delivery_unknown", "sending"] },
+        })
+    );
+    return Boolean(existing);
+};
+
+const clearOldFailedAttemptRetryDelays = async (
+    escalationId,
+    { EscalationAttemptModel = null, excludeRuleId = null } = {}
+) => {
+    const attemptModel = resolveAttemptModel(EscalationAttemptModel);
+    if (!escalationId || typeof attemptModel?.updateMany !== "function") {
+        return;
+    }
+    const filter = {
+        escalationId,
+        status: "failed",
+        ...(excludeRuleId && { ruleId: { $ne: excludeRuleId } }),
+    };
+    await attemptModel.updateMany(filter, {
+        $set: { nextRetryAt: null },
+    });
+};
 
 /**
  * Calculate complaint resolution deadline.
@@ -151,6 +200,7 @@ export const resolveIssueEscalation = async (
         {
             $set: {
                 escalationStatus: "resolved",
+                statusReason: "issue_resolved",
                 nextEscalationAt: null,
                 nextRetryAt: null,
                 manualReconciliationRequired: false,
@@ -166,7 +216,7 @@ export const resolveIssueEscalation = async (
  */
 export const cancelIssueEscalation = async (
     issueId,
-    { IssueEscalationModel = IssueEscalation } = {}
+    { IssueEscalationModel = IssueEscalation, statusReason = "issue_deleted" } = {}
 ) => {
     if (!issueId) return null;
     return IssueEscalationModel.findOneAndUpdate(
@@ -177,9 +227,240 @@ export const cancelIssueEscalation = async (
         {
             $set: {
                 escalationStatus: "cancelled",
+                statusReason,
                 nextEscalationAt: null,
                 nextRetryAt: null,
                 manualReconciliationRequired: false,
+            },
+        },
+        { returnDocument: "after", runValidators: true }
+    );
+};
+
+/**
+ * Safely reactivate IssueEscalation when a Resolved complaint is reopened (or a missing-rule cancellation is recovered).
+ * Preserves currentLevel and history, increments escalationEpoch to fence stale pre-resolve attempts,
+ * shifts scheduleAnchorAt by paused duration to prevent post-reopen notification bursts,
+ * and preserves delivery_unknown / sending manual reconciliation holds.
+ */
+export const reactivateIssueEscalation = async (
+    issue,
+    {
+        IssueEscalationModel = IssueEscalation,
+        EscalationRuleModel = EscalationRule,
+        EscalationAttemptModel = null,
+        previousStatus = "Resolved",
+        now = new Date(),
+    } = {}
+) => {
+    if (!issue?._id || issue.status === "Resolved") {
+        return null;
+    }
+
+    const existing = await execLean(
+        IssueEscalationModel.findOne({ issueId: issue._id })
+    );
+
+    const matchingRule = await execLean(
+        EscalationRuleModel.findOne({
+            category: issue.category,
+            priority: issue.priority,
+            isActive: true,
+        })
+    );
+
+    if (!existing) {
+        if (!matchingRule) {
+            console.warn(
+                `[EscalationSLA] Reopened issue ${issue._id} has no existing escalation and no active rule for (${issue.category}, ${issue.priority}); leaving unscheduled.`
+            );
+            return null;
+        }
+        const { dueAt, nextEscalationAt } = buildInitialSlaSchedule({
+            issue: { ...issue, createdAt: now },
+            rule: matchingRule,
+        });
+        try {
+            return await IssueEscalationModel.create({
+                issueId: issue._id,
+                ruleId: matchingRule._id,
+                dueAt,
+                nextEscalationAt,
+                scheduleAnchorAt: now,
+                escalationEpoch: 1,
+                escalationStatus: dueAt <= now ? "overdue" : "active",
+                nextRetryAt: null,
+                manualReconciliationRequired: false,
+                statusReason: null,
+            });
+        } catch (error) {
+            if (error?.code === 11000) {
+                return null;
+            }
+            throw error;
+        }
+    }
+
+    if (existing.escalationStatus === "exhausted") {
+        return existing;
+    }
+
+    if (
+        existing.escalationStatus === "cancelled" &&
+        existing.statusReason !== "no_matching_active_rule"
+    ) {
+        return existing;
+    }
+
+    if (ACTIVE_ESCALATION_STATUSES.includes(existing.escalationStatus)) {
+        return syncIssueEscalationOnMutation(issue, {
+            categoryChanged: String(existing.ruleId) !== String(matchingRule?._id),
+            IssueEscalationModel,
+            EscalationRuleModel,
+            EscalationAttemptModel,
+            now,
+        });
+    }
+
+    const nextEpoch = getEscalationEpoch(existing) + 1;
+    const currentLevel = existing.currentLevel || 0;
+    const hasAmbiguousAttempt = await hasUnresolvedAmbiguousAttempt(
+        existing._id,
+        EscalationAttemptModel
+    );
+
+    if (!matchingRule) {
+        return IssueEscalationModel.findOneAndUpdate(
+            {
+                _id: existing._id,
+                escalationStatus: existing.escalationStatus,
+                currentLevel,
+            },
+            {
+                $set: {
+                    escalationStatus: "cancelled",
+                    statusReason: "no_matching_active_rule",
+                    resolvedAt: null,
+                    nextEscalationAt: null,
+                    nextRetryAt: null,
+                    escalationEpoch: nextEpoch,
+                    manualReconciliationRequired: hasAmbiguousAttempt,
+                },
+                $push: {
+                    history: {
+                        level: currentLevel,
+                        escalatedAt: now,
+                        reason: `Complaint reopened from ${previousStatus} without matching active rule; escalation cancelled cleanly`,
+                        notificationStatus: "pending",
+                    },
+                },
+            },
+            { returnDocument: "after", runValidators: true }
+        );
+    }
+
+    const nextLevel = getNextEscalationLevel({
+        escalationLevels: matchingRule.escalationLevels,
+        currentLevel,
+    });
+
+    if (currentLevel > 0 && !nextLevel) {
+        return IssueEscalationModel.findOneAndUpdate(
+            {
+                _id: existing._id,
+                escalationStatus: existing.escalationStatus,
+                currentLevel,
+            },
+            {
+                $set: {
+                    ruleId: matchingRule._id,
+                    escalationStatus: "exhausted",
+                    statusReason: null,
+                    resolvedAt: null,
+                    nextEscalationAt: null,
+                    nextRetryAt: null,
+                    escalationEpoch: nextEpoch,
+                    manualReconciliationRequired: hasAmbiguousAttempt,
+                },
+                $push: {
+                    history: {
+                        level: currentLevel,
+                        escalatedAt: now,
+                        reason: `Complaint reopened from ${previousStatus} at final configured level; marked exhausted`,
+                        notificationStatus: "pending",
+                    },
+                },
+            },
+            { returnDocument: "after", runValidators: true }
+        );
+    }
+
+    const prevAnchor = new Date(existing.scheduleAnchorAt || issue.createdAt || now);
+    const pausedSince = existing.resolvedAt
+        ? new Date(existing.resolvedAt)
+        : prevAnchor;
+    const rawElapsedMs =
+        Number.isNaN(prevAnchor.getTime()) || Number.isNaN(pausedSince.getTime())
+            ? 0
+            : Math.max(0, pausedSince.getTime() - prevAnchor.getTime());
+
+    // Cap pre-resolution elapsed time at the next pending threshold so a long resolved gap
+    // never compresses multiple remaining escalation levels into an immediate burst.
+    const capHours = nextLevel ? nextLevel.afterHours : matchingRule.slaHours;
+    const clampedElapsedMs = Math.min(rawElapsedMs, capHours * 60 * 60 * 1000);
+    const newAnchor = new Date(now.getTime() - clampedElapsedMs);
+
+    const dueAt = calculateSlaDeadline({
+        createdAt: newAnchor,
+        slaHours: matchingRule.slaHours,
+    });
+    const nextEscalationAt = calculateNextEscalationAt({
+        createdAt: newAnchor,
+        escalationLevels: matchingRule.escalationLevels,
+        currentLevel,
+    });
+
+    if (nextEscalationAt && nextEscalationAt < dueAt) {
+        throw new Error("Escalation deadline cannot be earlier than the SLA deadline");
+    }
+
+    const nextStatus =
+        currentLevel > 0
+            ? "escalated"
+            : dueAt <= now
+                ? "overdue"
+                : "active";
+
+    await clearOldFailedAttemptRetryDelays(existing._id, {
+        EscalationAttemptModel,
+    });
+
+    return IssueEscalationModel.findOneAndUpdate(
+        {
+            _id: existing._id,
+            escalationStatus: existing.escalationStatus,
+            currentLevel,
+        },
+        {
+            $set: {
+                ruleId: matchingRule._id,
+                dueAt,
+                nextEscalationAt,
+                scheduleAnchorAt: newAnchor,
+                escalationStatus: nextStatus,
+                statusReason: null,
+                resolvedAt: null,
+                nextRetryAt: null,
+                escalationEpoch: nextEpoch,
+                manualReconciliationRequired: hasAmbiguousAttempt,
+            },
+            $push: {
+                history: {
+                    level: currentLevel,
+                    escalatedAt: now,
+                    reason: `Complaint reopened from ${previousStatus}; SLA escalation reactivated (epoch ${nextEpoch})`,
+                    notificationStatus: "pending",
+                },
             },
         },
         { returnDocument: "after", runValidators: true }
@@ -194,8 +475,11 @@ export const syncIssueEscalationOnMutation = async (
     {
         categoryChanged = false,
         priorityChanged = false,
+        previousStatus = null,
+        forceRuleSync = false,
         IssueEscalationModel = IssueEscalation,
         EscalationRuleModel = EscalationRule,
+        EscalationAttemptModel = null,
         now = new Date(),
     } = {}
 ) => {
@@ -205,7 +489,17 @@ export const syncIssueEscalationOnMutation = async (
         return resolveIssueEscalation(issue._id, { IssueEscalationModel, now });
     }
 
-    if (!categoryChanged && !priorityChanged) {
+    if (previousStatus === "Resolved" && issue.status !== "Resolved") {
+        return reactivateIssueEscalation(issue, {
+            IssueEscalationModel,
+            EscalationRuleModel,
+            EscalationAttemptModel,
+            previousStatus,
+            now,
+        });
+    }
+
+    if (!categoryChanged && !priorityChanged && !forceRuleSync) {
         return null;
     }
 
@@ -213,7 +507,15 @@ export const syncIssueEscalationOnMutation = async (
         IssueEscalationModel.findOne({ issueId: issue._id })
     );
 
-    if (existing && !ACTIVE_ESCALATION_STATUSES.includes(existing.escalationStatus)) {
+    const isRecoverableRuleCancel =
+        existing?.escalationStatus === "cancelled" &&
+        existing?.statusReason === "no_matching_active_rule";
+
+    if (
+        existing &&
+        !ACTIVE_ESCALATION_STATUSES.includes(existing.escalationStatus) &&
+        !isRecoverableRuleCancel
+    ) {
         return existing;
     }
 
@@ -239,9 +541,12 @@ export const syncIssueEscalationOnMutation = async (
                 ruleId: matchingRule._id,
                 dueAt,
                 nextEscalationAt,
+                scheduleAnchorAt: issue.createdAt || now,
+                escalationEpoch: 1,
                 escalationStatus: dueAt <= now ? "overdue" : "active",
                 nextRetryAt: null,
                 manualReconciliationRequired: false,
+                statusReason: null,
             });
         } catch (error) {
             if (error?.code === 11000) {
@@ -251,7 +556,15 @@ export const syncIssueEscalationOnMutation = async (
         }
     }
 
+    const hasAmbiguousAttempt = await hasUnresolvedAmbiguousAttempt(
+        existing._id,
+        EscalationAttemptModel
+    );
+
     if (!matchingRule) {
+        if (isRecoverableRuleCancel) {
+            return existing;
+        }
         return IssueEscalationModel.findOneAndUpdate(
             {
                 _id: existing._id,
@@ -260,40 +573,45 @@ export const syncIssueEscalationOnMutation = async (
             {
                 $set: {
                     escalationStatus: "cancelled",
+                    statusReason: "no_matching_active_rule",
                     nextEscalationAt: null,
                     nextRetryAt: null,
-                    manualReconciliationRequired: false,
+                    manualReconciliationRequired: hasAmbiguousAttempt,
                 },
             },
             { returnDocument: "after", runValidators: true }
         );
     }
 
+    const anchorDate = existing.scheduleAnchorAt || issue.createdAt || now;
     const dueAt = calculateSlaDeadline({
-        createdAt: issue.createdAt || now,
+        createdAt: anchorDate,
         slaHours: matchingRule.slaHours,
     });
     const nextEscalationAt = calculateNextEscalationAt({
-        createdAt: issue.createdAt || now,
+        createdAt: anchorDate,
         escalationLevels: matchingRule.escalationLevels,
         currentLevel: existing.currentLevel,
     });
 
-    if (existing.currentLevel > 0 && !nextEscalationAt) {
+    const currentLevel = existing.currentLevel || 0;
+
+    if (currentLevel > 0 && !nextEscalationAt) {
         return IssueEscalationModel.findOneAndUpdate(
             {
                 _id: existing._id,
-                escalationStatus: { $in: ACTIVE_ESCALATION_STATUSES },
-                currentLevel: existing.currentLevel,
+                escalationStatus: existing.escalationStatus,
+                currentLevel,
             },
             {
                 $set: {
                     ruleId: matchingRule._id,
                     dueAt,
                     escalationStatus: "exhausted",
+                    statusReason: null,
                     nextEscalationAt: null,
                     nextRetryAt: null,
-                    manualReconciliationRequired: false,
+                    manualReconciliationRequired: hasAmbiguousAttempt,
                 },
             },
             { returnDocument: "after", runValidators: true }
@@ -304,9 +622,20 @@ export const syncIssueEscalationOnMutation = async (
         throw new Error("Escalation deadline cannot be earlier than the SLA deadline");
     }
 
+    const ruleChanged = String(existing.ruleId) !== String(matchingRule._id);
+    if (ruleChanged || isRecoverableRuleCancel) {
+        await clearOldFailedAttemptRetryDelays(existing._id, {
+            EscalationAttemptModel,
+            excludeRuleId: matchingRule._id,
+        });
+    }
+
+    const preserveManualPause =
+        hasAmbiguousAttempt || existing.manualReconciliationRequired === true;
+
     const nextStatus =
-        existing.currentLevel > 0
-            ? existing.escalationStatus
+        currentLevel > 0
+            ? "escalated"
             : dueAt <= now
                 ? "overdue"
                 : "active";
@@ -314,8 +643,8 @@ export const syncIssueEscalationOnMutation = async (
     return IssueEscalationModel.findOneAndUpdate(
         {
             _id: existing._id,
-            escalationStatus: { $in: ACTIVE_ESCALATION_STATUSES },
-            currentLevel: existing.currentLevel,
+            escalationStatus: existing.escalationStatus,
+            currentLevel,
         },
         {
             $set: {
@@ -323,10 +652,24 @@ export const syncIssueEscalationOnMutation = async (
                 dueAt,
                 nextEscalationAt,
                 escalationStatus: nextStatus,
-                ...(existing.manualReconciliationRequired !== true && {
-                    nextRetryAt: null,
+                statusReason: null,
+                ...(isRecoverableRuleCancel && {
+                    escalationEpoch: getEscalationEpoch(existing) + 1,
                 }),
+                ...(preserveManualPause
+                    ? { manualReconciliationRequired: true }
+                    : { nextRetryAt: null, manualReconciliationRequired: false }),
             },
+            ...(isRecoverableRuleCancel && {
+                $push: {
+                    history: {
+                        level: currentLevel,
+                        escalatedAt: now,
+                        reason: "Matching active escalation rule restored after category/priority update; escalation reactivated",
+                        notificationStatus: "pending",
+                    },
+                },
+            }),
         },
         { returnDocument: "after", runValidators: true }
     );
