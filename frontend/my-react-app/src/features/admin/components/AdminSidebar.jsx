@@ -61,7 +61,7 @@ export default function AdminSidebar({
                 </div>
 
                 {/* Nav items */}
-                <nav className="flex-1 space-y-1 px-3 py-4">
+                <nav className="flex-1 space-y-1 overflow-y-auto px-3 py-4">
                     {navItems.map(({ tab, icon }) => (
                         <button
                             key={tab}
@@ -70,7 +70,7 @@ export default function AdminSidebar({
                                 onTabChange(tab);
                                 onMobileClose();
                             }}
-                            className={`flex w-full items-center gap-3 rounded-lg px-4 py-2.5 text-sm font-medium transition-colors ${
+                            className={`flex w-full items-center gap-3 rounded-lg px-4 py-2.5 text-sm font-medium transition-colors cursor-pointer ${
                                 activeTab === tab
                                     ? "bg-slate-700 text-white"
                                     : "text-slate-400 hover:bg-slate-800 hover:text-white"

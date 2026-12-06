@@ -90,7 +90,7 @@ const Navbar = () => {
               <div className="flex items-center gap-3">
                 <Link
                   to="/dashboard"
-                  className="text-xs font-semibold text-white bg-blue-600 hover:bg-blue-700 px-4 py-2 rounded-xl shadow-xs transition flex items-center gap-1.5"
+                  className="text-xs font-semibold text-white bg-blue-600 hover:bg-blue-700 px-4 py-2 rounded-xl shadow-xs transition flex items-center gap-1.5 cursor-pointer"
                 >
                   <svg className="w-3.5 h-3.5" fill="none" viewBox="0 0 24 24" stroke="currentColor">
                     <path strokeLinecap="round" strokeLinejoin="round" strokeWidth={2} d="M3 12l2-2m0 0l7-7 7 7M5 10v10a1 1 0 001 1h3m10-11l2 2m-2-2v10a1 1 0 01-1 1h-3m-6 0a1 1 0 001-1v-4a1 1 0 011-1h2a1 1 0 011 1v4a1 1 0 001 1m-6 0h6" />
@@ -98,23 +98,26 @@ const Navbar = () => {
                   Dashboard
                 </Link>
 
-                {user?.role === 'admin' && (
+                {user?.role === 'admin' ? (
                   <Link
                     to="/admin"
-                    className="text-xs font-semibold text-purple-700 bg-purple-50 hover:bg-purple-100 px-3.5 py-2 rounded-xl border border-purple-200 transition"
+                    className="flex items-center gap-2 text-xs font-semibold text-purple-700 bg-purple-50 hover:bg-purple-100 px-3.5 py-1.5 rounded-xl border border-purple-200 transition cursor-pointer"
                   >
-                    Admin
+                    <span className="w-5 h-5 rounded-full bg-purple-200/80 text-purple-800 font-bold text-[11px] flex items-center justify-center">
+                      {(user?.name || 'A').charAt(0).toUpperCase()}
+                    </span>
+                    <span>Admin</span>
                   </Link>
-                )}
-
-                <div className="flex items-center gap-2 bg-slate-50 border border-slate-200/80 px-3 py-1.5 rounded-xl">
-                  <div className="w-6 h-6 rounded-full bg-emerald-100 text-emerald-700 font-bold text-xs flex items-center justify-center">
-                    {(user?.name || 'U').charAt(0).toUpperCase()}
+                ) : (
+                  <div className="flex items-center gap-2 bg-slate-50 border border-slate-200/80 px-3 py-1.5 rounded-xl">
+                    <div className="w-6 h-6 rounded-full bg-emerald-100 text-emerald-700 font-bold text-xs flex items-center justify-center">
+                      {(user?.name || 'U').charAt(0).toUpperCase()}
+                    </div>
+                    <span className="text-xs font-medium text-slate-700 truncate max-w-[120px]">
+                      {user?.name || 'Citizen'}
+                    </span>
                   </div>
-                  <span className="text-xs font-medium text-slate-700 truncate max-w-[120px]">
-                    {user?.name || 'Citizen'}
-                  </span>
-                </div>
+                )}
 
                 <button
                   onClick={() => logout()}
@@ -146,7 +149,7 @@ const Navbar = () => {
             <button
               onClick={() => setMobileMenuOpen(!mobileMenuOpen)}
               type="button"
-              className="p-2 rounded-lg text-slate-600 hover:text-slate-900 hover:bg-slate-100 focus:outline-none"
+              className="p-2 rounded-lg text-slate-600 hover:text-slate-900 hover:bg-slate-100 focus:outline-none cursor-pointer"
               aria-label="Toggle navigation menu"
             >
               <svg className="w-6 h-6" fill="none" viewBox="0 0 24 24" stroke="currentColor">
@@ -208,28 +211,29 @@ const Navbar = () => {
                 <Link
                   to="/dashboard"
                   onClick={() => setMobileMenuOpen(false)}
-                  className="w-full text-center py-2 text-sm font-semibold text-white bg-blue-600 rounded-lg shadow-2xs"
+                  className="w-full text-center py-2 text-sm font-semibold text-white bg-blue-600 rounded-lg shadow-2xs cursor-pointer"
                 >
                   Go to Dashboard
                 </Link>
-                <span className="text-sm font-medium text-slate-700">
-                  {user?.name || 'Citizen'}
-                </span>
-                {user?.role === 'admin' && (
+                {user?.role === 'admin' ? (
                   <Link
                     to="/admin"
                     onClick={() => setMobileMenuOpen(false)}
-                    className="w-full text-center py-2 text-sm font-semibold text-blue-700 bg-blue-50 border border-blue-200 rounded-lg"
+                    className="w-full text-center py-2 text-sm font-semibold text-purple-700 bg-purple-50 hover:bg-purple-100 border border-purple-200 rounded-lg cursor-pointer"
                   >
-                    Admin Inbox
+                    Admin
                   </Link>
+                ) : (
+                  <span className="text-sm font-medium text-slate-700">
+                    {user?.name || 'Citizen'}
+                  </span>
                 )}
                 <button
                   onClick={() => {
                     logout();
                     setMobileMenuOpen(false);
                   }}
-                  className="text-xs font-semibold text-rose-600 bg-rose-50 px-3 py-1.5 rounded-md"
+                  className="text-xs font-semibold text-rose-600 bg-rose-50 hover:bg-rose-100 px-3 py-2 rounded-md cursor-pointer"
                 >
                   Logout
                 </button>
