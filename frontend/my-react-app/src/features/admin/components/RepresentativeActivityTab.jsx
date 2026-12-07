@@ -96,37 +96,57 @@ export default function RepresentativeActivityTab() {
 
             {error && <ErrorBanner message={error} />}
 
-            <div className="grid grid-cols-1 gap-3 rounded-xl border border-slate-200 bg-white p-4 shadow-sm sm:grid-cols-2 lg:flex lg:flex-wrap lg:items-end">
-                <label className="flex flex-col gap-1 min-w-0 text-xs font-semibold uppercase tracking-wide text-slate-600 lg:min-w-[200px]">
-                    Delivery
-                    <select
-                        value={deliveryStatus}
-                        onChange={(event) => setDeliveryStatus(event.target.value)}
-                        className="w-full min-w-0 rounded-lg border border-slate-300 bg-white px-3 py-2 text-sm font-normal normal-case tracking-normal text-slate-800 cursor-pointer"
-                    >
-                        {DELIVERY_STATUSES.map((status) => (
-                            <option key={status.value} value={status.value}>{status.label}</option>
-                        ))}
-                    </select>
+            <div className="grid grid-cols-1 gap-3 rounded-xl border border-slate-200 bg-white p-3.5 sm:p-4 shadow-sm sm:grid-cols-2 md:grid-cols-[minmax(0,1fr)_minmax(0,1fr)_auto] md:items-end">
+                <label className="flex flex-col gap-1.5 min-w-0 text-xs font-semibold uppercase tracking-wide text-slate-600">
+                    <span>Delivery</span>
+                    <div className="relative">
+                        <select
+                            value={deliveryStatus}
+                            onChange={(event) => setDeliveryStatus(event.target.value)}
+                            className="w-full min-w-0 appearance-none truncate rounded-xl border border-slate-200 bg-slate-50/70 hover:bg-white pl-3.5 pr-9 py-2 text-sm font-normal normal-case tracking-normal text-slate-800 shadow-2xs transition focus:border-emerald-500 focus:bg-white focus:outline-none focus:ring-2 focus:ring-emerald-500/20 cursor-pointer"
+                        >
+                            {DELIVERY_STATUSES.map((status) => (
+                                <option key={status.value} value={status.value}>{status.label}</option>
+                            ))}
+                        </select>
+                        <svg
+                            className="pointer-events-none absolute right-3 top-1/2 h-4 w-4 -translate-y-1/2 text-slate-400"
+                            fill="none"
+                            viewBox="0 0 24 24"
+                            stroke="currentColor"
+                        >
+                            <path strokeLinecap="round" strokeLinejoin="round" strokeWidth={2} d="M19 9l-7 7-7-7" />
+                        </svg>
+                    </div>
                 </label>
-                <label className="flex flex-col gap-1 min-w-0 text-xs font-semibold uppercase tracking-wide text-slate-600 lg:min-w-[220px]">
-                    Response
-                    <select
-                        value={responseStatus}
-                        onChange={(event) => setResponseStatus(event.target.value)}
-                        className="w-full min-w-0 rounded-lg border border-slate-300 bg-white px-3 py-2 text-sm font-normal normal-case tracking-normal text-slate-800 cursor-pointer"
-                    >
-                        <option value="">All response statuses</option>
-                        {RESPONSE_STATUSES.map((status) => (
-                            <option key={status.value} value={status.value}>{status.label}</option>
-                        ))}
-                    </select>
+                <label className="flex flex-col gap-1.5 min-w-0 text-xs font-semibold uppercase tracking-wide text-slate-600">
+                    <span>Response</span>
+                    <div className="relative">
+                        <select
+                            value={responseStatus}
+                            onChange={(event) => setResponseStatus(event.target.value)}
+                            className="w-full min-w-0 appearance-none truncate rounded-xl border border-slate-200 bg-slate-50/70 hover:bg-white pl-3.5 pr-9 py-2 text-sm font-normal normal-case tracking-normal text-slate-800 shadow-2xs transition focus:border-emerald-500 focus:bg-white focus:outline-none focus:ring-2 focus:ring-emerald-500/20 cursor-pointer"
+                        >
+                            <option value="">All response statuses</option>
+                            {RESPONSE_STATUSES.map((status) => (
+                                <option key={status.value} value={status.value}>{status.label}</option>
+                            ))}
+                        </select>
+                        <svg
+                            className="pointer-events-none absolute right-3 top-1/2 h-4 w-4 -translate-y-1/2 text-slate-400"
+                            fill="none"
+                            viewBox="0 0 24 24"
+                            stroke="currentColor"
+                        >
+                            <path strokeLinecap="round" strokeLinejoin="round" strokeWidth={2} d="M19 9l-7 7-7-7" />
+                        </svg>
+                    </div>
                 </label>
                 <button
                     type="button"
                     onClick={() => load()}
                     disabled={loading}
-                    className="w-full sm:col-span-2 lg:w-auto lg:ml-auto rounded-lg border border-slate-300 bg-white hover:bg-slate-50 px-4 py-2 text-sm font-semibold text-slate-700 transition cursor-pointer disabled:cursor-not-allowed disabled:opacity-50"
+                    className="w-full sm:col-span-2 md:col-span-1 md:w-auto shrink-0 rounded-xl border border-slate-200 bg-white hover:bg-slate-50 px-4 py-2 text-sm font-semibold text-slate-700 shadow-2xs transition cursor-pointer disabled:cursor-not-allowed disabled:opacity-50"
                 >
                     {loading ? "Refreshing…" : "Refresh"}
                 </button>
@@ -186,24 +206,34 @@ export default function RepresentativeActivityTab() {
                                     <label className="sr-only" htmlFor={`response-${notification._id}`}>
                                         Representative response status
                                     </label>
-                                    <select
-                                        id={`response-${notification._id}`}
-                                        value={selectedStatus}
-                                        onChange={(event) => setDraftStatuses((current) => ({
-                                            ...current,
-                                            [notification._id]: event.target.value,
-                                        }))}
-                                        className="w-full min-w-0 sm:flex-1 rounded-lg border border-slate-300 bg-white px-3 py-2 text-sm cursor-pointer"
-                                    >
-                                        {RESPONSE_STATUSES.map((status) => (
-                                            <option key={status.value} value={status.value}>{status.label}</option>
-                                        ))}
-                                    </select>
+                                    <div className="relative w-full min-w-0 sm:flex-1">
+                                        <select
+                                            id={`response-${notification._id}`}
+                                            value={selectedStatus}
+                                            onChange={(event) => setDraftStatuses((current) => ({
+                                                ...current,
+                                                [notification._id]: event.target.value,
+                                            }))}
+                                            className="w-full min-w-0 appearance-none truncate rounded-xl border border-slate-200 bg-slate-50/70 hover:bg-white pl-3.5 pr-9 py-2 text-sm text-slate-800 transition focus:border-emerald-500 focus:bg-white focus:outline-none focus:ring-2 focus:ring-emerald-500/20 cursor-pointer"
+                                        >
+                                            {RESPONSE_STATUSES.map((status) => (
+                                                <option key={status.value} value={status.value}>{status.label}</option>
+                                            ))}
+                                        </select>
+                                        <svg
+                                            className="pointer-events-none absolute right-3 top-1/2 h-4 w-4 -translate-y-1/2 text-slate-400"
+                                            fill="none"
+                                            viewBox="0 0 24 24"
+                                            stroke="currentColor"
+                                        >
+                                            <path strokeLinecap="round" strokeLinejoin="round" strokeWidth={2} d="M19 9l-7 7-7-7" />
+                                        </svg>
+                                    </div>
                                     <button
                                         type="button"
                                         onClick={() => saveResponse(notification)}
                                         disabled={updatingId === notification._id || selectedStatus === notification.responseStatus}
-                                        className="w-full sm:w-auto shrink-0 rounded-lg bg-emerald-700 hover:bg-emerald-800 px-3.5 py-2 text-sm font-semibold text-white transition cursor-pointer disabled:cursor-not-allowed disabled:opacity-50"
+                                        className="w-full sm:w-auto shrink-0 rounded-xl bg-emerald-700 hover:bg-emerald-800 px-3.5 py-2 text-sm font-semibold text-white transition cursor-pointer disabled:cursor-not-allowed disabled:opacity-50"
                                     >
                                         {updatingId === notification._id ? "Saving…" : "Save response"}
                                     </button>
