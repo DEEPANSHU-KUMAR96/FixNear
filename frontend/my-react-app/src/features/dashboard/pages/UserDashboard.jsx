@@ -12,7 +12,7 @@ import IssueModal from '../../issues/components/IssueModal';
 
 export default function UserDashboard() {
   const navigate = useNavigate();
-  const { isAuthenticated, user, logout } = useAuth();
+  const { isAuthenticated, serviceUnavailable, user, logout } = useAuth();
   const {
     issues,
     isLoading: isIssuesLoading,
@@ -46,12 +46,12 @@ export default function UserDashboard() {
   // Toast Banner State
   const [toastMessage, setToastMessage] = useState('');
 
-  // 1. Guard: Redirect if not authenticated
+  // 1. Guard: Redirect if not authenticated (keep user in place on temporary 503 outage)
   useEffect(() => {
-    if (!isAuthenticated) {
+    if (!isAuthenticated && !serviceUnavailable) {
       navigate('/login', { replace: true });
     }
-  }, [isAuthenticated, navigate]);
+  }, [isAuthenticated, serviceUnavailable, navigate]);
 
   // 2. Fetch issues from backend for current user
   useEffect(() => {

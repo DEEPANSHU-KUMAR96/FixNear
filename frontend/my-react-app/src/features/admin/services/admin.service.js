@@ -1,4 +1,5 @@
 import axios from "axios";
+import { normalizeApiError } from "../../../utils/api-error.utils";
 
 const API_URL = axios.create({
     baseURL: import.meta.env.VITE_URL || "http://localhost:3000/api/",
@@ -24,9 +25,6 @@ const authConfig = () => {
     return token ? { headers: { Authorization: `Bearer ${token}` } } : {};
 };
 
-const getErrorMessage = (error) =>
-    error.response?.data?.message || error.message || "Admin request failed";
-
 // ── Inquiries ──
 
 export async function getAdminInquiries() {
@@ -34,7 +32,7 @@ export async function getAdminInquiries() {
         const response = await API_URL.get("admin/inquiries", authConfig());
         return response.data.inquiries;
     } catch (error) {
-        throw new Error(getErrorMessage(error), { cause: error });
+        throw normalizeApiError(error, "Admin request failed");
     }
 }
 
@@ -47,7 +45,7 @@ export async function updateAdminInquiryStatus(id, status) {
         );
         return response.data.inquiry;
     } catch (error) {
-        throw new Error(getErrorMessage(error), { cause: error });
+        throw normalizeApiError(error, "Admin request failed");
     }
 }
 
@@ -55,7 +53,7 @@ export async function deleteAdminInquiry(id) {
     try {
         await API_URL.delete(`admin/inquiries/${id}`, authConfig());
     } catch (error) {
-        throw new Error(getErrorMessage(error), { cause: error });
+        throw normalizeApiError(error, "Admin request failed");
     }
 }
 
@@ -66,7 +64,7 @@ export async function getAdminStats() {
         const response = await API_URL.get("admin/stats", authConfig());
         return response.data.stats;
     } catch (error) {
-        throw new Error(getErrorMessage(error), { cause: error });
+        throw normalizeApiError(error, "Admin request failed");
     }
 }
 
@@ -77,7 +75,7 @@ export async function getAdminUsers() {
         const response = await API_URL.get("admin/users", authConfig());
         return response.data.users;
     } catch (error) {
-        throw new Error(getErrorMessage(error), { cause: error });
+        throw normalizeApiError(error, "Admin request failed");
     }
 }
 
@@ -88,7 +86,7 @@ export async function getAdminAllIssues() {
         const response = await API_URL.get("admin/issues", authConfig());
         return response.data.issues;
     } catch (error) {
-        throw new Error(getErrorMessage(error), { cause: error });
+        throw normalizeApiError(error, "Admin request failed");
     }
 }
 
@@ -101,7 +99,7 @@ export async function updateAdminIssueStatus(id, status) {
         );
         return response.data.issue;
     } catch (error) {
-        throw new Error(getErrorMessage(error), { cause: error });
+        throw normalizeApiError(error, "Admin request failed");
     }
 }
 
@@ -109,7 +107,7 @@ export async function deleteAdminIssue(id) {
     try {
         await API_URL.delete(`admin/issues/${id}`, authConfig());
     } catch (error) {
-        throw new Error(getErrorMessage(error), { cause: error });
+        throw normalizeApiError(error, "Admin request failed");
     }
 }
 
@@ -117,7 +115,7 @@ const adminRequest = async (request) => {
     try {
         return (await request).data;
     } catch (error) {
-        throw new Error(getErrorMessage(error), { cause: error });
+        throw normalizeApiError(error, "Admin request failed");
     }
 };
 

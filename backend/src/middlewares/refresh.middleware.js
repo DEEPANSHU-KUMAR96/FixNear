@@ -2,6 +2,12 @@ import jwt from "jsonwebtoken";
 import User from "../models/user.model.js";
 import { config } from "../config/config.js";
 import { clearAuthCookies } from "../utils/auth.utils.js";
+import {
+    isLiveDbDisconnected,
+    isMongoTransientError,
+    logDatabaseOutage,
+    sendServiceUnavailable,
+} from "../utils/db-error.utils.js";
 
 export const verifyRefreshToken = async (req, res, next) => {
     const token = req.cookies?.refreshToken;
@@ -31,10 +37,23 @@ export const verifyRefreshToken = async (req, res, next) => {
         });
     }
 
+    if (isLiveDbDisconnected()) {
+        logDatabaseOutage("Refresh token verification", {
+            name: "MongoNotConnectedError",
+            code: "DISCONNECTED",
+            message: "MongoDB connection is not ready",
+        });
+        return sendServiceUnavailable(res);
+    }
+
     let user;
     try {
         user = await User.findById(decoded.id);
     } catch (error) {
+        if (isMongoTransientError(error)) {
+            logDatabaseOutage("Refresh token user lookup", error);
+            return sendServiceUnavailable(res);
+        }
         return next(error);
     }
 

@@ -1,4 +1,5 @@
 import axios from 'axios';
+import { normalizeApiError } from '../../../utils/api-error.utils';
 
 const Api = axios.create({
     baseURL: import.meta.env.VITE_URL || 'http://localhost:3000/api/',
@@ -29,22 +30,6 @@ Api.interceptors.request.use((config) => {
     }
     return config;
 });
-
-const getErrorMessage = (err) => {
-    if (err.response?.data?.message) {
-        return err.response.data.message;
-    }
-    if (err.response?.data?.errors && Array.isArray(err.response.data.errors) && err.response.data.errors.length > 0) {
-        return err.response.data.errors.map(e => e.msg || e.message).join('. ');
-    }
-    if (typeof err.response?.data === 'string') {
-        return err.response.data;
-    }
-    if (err.message) {
-        return err.message;
-    }
-    return 'An unexpected error occurred';
-};
 
 const toIssuePayload = (data) => {
     if (typeof File !== 'undefined' && data?.image instanceof File) {
@@ -78,9 +63,7 @@ export async function createIssue(data) {
         const response = await Api.post('issues/create', payload);
         return response.data;
     } catch (err) {
-        const error = new Error(getErrorMessage(err), { cause: err });
-        error.response = err.response ? { data: err.response.data, status: err.response.status } : undefined;
-        throw error;
+        throw normalizeApiError(err, 'Failed to create issue');
     }
 }
 
@@ -89,8 +72,7 @@ export async function getAllIssues() {
         const response = await Api.get('issues/all');
         return response.data;
     } catch (err) {
-        const error = new Error(getErrorMessage(err));
-        throw error;
+        throw normalizeApiError(err, 'Failed to fetch issues');
     }
 }
 
@@ -99,8 +81,7 @@ export async function getMyIssues() {
         const response = await Api.get('issues/get-issue');
         return response.data;
     } catch (err) {
-        const error = new Error(getErrorMessage(err));
-        throw error;
+        throw normalizeApiError(err, 'Failed to fetch your issues');
     }
 }
 
@@ -109,8 +90,7 @@ export async function searchIssues(query = '') {
         const response = await Api.get(`issues/my?search=${encodeURIComponent(query)}`);
         return response.data;
     } catch (err) {
-        const error = new Error(getErrorMessage(err));
-        throw error;
+        throw normalizeApiError(err, 'Failed to search issues');
     }
 }
 
@@ -119,8 +99,7 @@ export async function getSingleIssue(id) {
         const response = await Api.get(`issues/${id}`);
         return response.data;
     } catch (err) {
-        const error = new Error(getErrorMessage(err));
-        throw error;
+        throw normalizeApiError(err, 'Failed to fetch issue');
     }
 }
 
@@ -129,7 +108,7 @@ export async function getIssueRepresentativeConnect(id) {
         const response = await Api.get(`issues/${id}/representative-connect`);
         return response.data;
     } catch (err) {
-        throw new Error(getErrorMessage(err), { cause: err });
+        throw normalizeApiError(err, 'Failed to load representative connect options');
     }
 }
 
@@ -138,7 +117,7 @@ export async function getIssueRepresentativeNotifications(id) {
         const response = await Api.get(`issues/${id}/representative-notifications`);
         return response.data;
     } catch (err) {
-        throw new Error(getErrorMessage(err), { cause: err });
+        throw normalizeApiError(err, 'Failed to load representative notifications');
     }
 }
 
@@ -147,7 +126,7 @@ export async function sendIssueRepresentativeEmails(id, payload) {
         const response = await Api.post(`issues/${id}/representative-notifications`, payload);
         return response.data;
     } catch (err) {
-        throw new Error(getErrorMessage(err), { cause: err });
+        throw normalizeApiError(err, 'Failed to send representative emails');
     }
 }
 
@@ -156,7 +135,7 @@ export async function createIssueWhatsAppShare(id, payload) {
         const response = await Api.post(`issues/${id}/whatsapp-share`, payload);
         return response.data;
     } catch (err) {
-        throw new Error(getErrorMessage(err), { cause: err });
+        throw normalizeApiError(err, 'Failed to create WhatsApp share link');
     }
 }
 
@@ -165,7 +144,7 @@ export async function revokeIssueShare(id, shareId) {
         const response = await Api.post(`issues/${id}/shares/${shareId}/revoke`);
         return response.data;
     } catch (err) {
-        throw new Error(getErrorMessage(err), { cause: err });
+        throw normalizeApiError(err, 'Failed to revoke share link');
     }
 }
 
@@ -174,7 +153,7 @@ export async function getSharedIssue(token) {
         const response = await Api.get(`issues/shared/${encodeURIComponent(token)}`);
         return response.data;
     } catch (err) {
-        throw new Error(getErrorMessage(err), { cause: err });
+        throw normalizeApiError(err, 'Failed to load shared complaint');
     }
 }
 
@@ -184,8 +163,7 @@ export async function updateIssue(id, updates) {
         const response = await Api.patch(`issues/${id}`, payload);
         return response.data;
     } catch (err) {
-        const error = new Error(getErrorMessage(err));
-        throw error;
+        throw normalizeApiError(err, 'Failed to update issue');
     }
 }
 
@@ -194,8 +172,7 @@ export async function updateIssueStatus(id, status) {
         const response = await Api.patch(`issues/${id}/status`, { status });
         return response.data;
     } catch (err) {
-        const error = new Error(getErrorMessage(err));
-        throw error;
+        throw normalizeApiError(err, 'Failed to update issue status');
     }
 }
 
@@ -204,8 +181,7 @@ export async function deleteIssue(id) {
         const response = await Api.delete(`issues/${id}`);
         return response.data;
     } catch (err) {
-        const error = new Error(getErrorMessage(err));
-        throw error;
+        throw normalizeApiError(err, 'Failed to delete issue');
     }
 }
 
@@ -214,7 +190,6 @@ export async function upvoteIssue(id) {
         const response = await Api.post(`issues/${id}/upvote`, {});
         return response.data;
     } catch (err) {
-        const error = new Error(getErrorMessage(err));
-        throw error;
+        throw normalizeApiError(err, 'Failed to toggle upvote');
     }
 }

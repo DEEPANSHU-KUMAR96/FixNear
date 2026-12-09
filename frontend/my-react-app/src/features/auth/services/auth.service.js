@@ -1,4 +1,5 @@
 import axios from 'axios';
+import { normalizeApiError } from '../../../utils/api-error.utils';
 
 const API_URL = axios.create({
     baseURL: import.meta.env.VITE_URL || 'http://localhost:3000/api/',
@@ -27,22 +28,6 @@ API_URL.interceptors.request.use((config) => {
     return config;
 });
 
-const getErrorMessage = (err) => {
-    if (err.response?.data?.message) {
-        return err.response.data.message;
-    }
-    if (err.response?.data?.errors && Array.isArray(err.response.data.errors) && err.response.data.errors.length > 0) {
-        return err.response.data.errors.map(e => e.msg || e.message).join('. ');
-    }
-    if (typeof err.response?.data === 'string') {
-        return err.response.data;
-    }
-    if (err.message) {
-        return err.message;
-    }
-    return 'An unexpected error occurred';
-};
-
 export async function registerUser(name, email, password, role){
     try{
         const res = await API_URL.post('auth/register', { name, email, password, role });
@@ -52,9 +37,7 @@ export async function registerUser(name, email, password, role){
         }
         return res.data;
     }catch(err){
-        const errorObj = new Error(getErrorMessage(err));
-        errorObj.response = err.response ? { data: err.response.data, status: err.response.status } : undefined;
-        throw errorObj;
+        throw normalizeApiError(err, 'Registration failed');
     }
 }
 
@@ -67,9 +50,7 @@ export async function loginUser(email, password){
         }
         return res.data;
     }catch(err){
-        const errorObj = new Error(getErrorMessage(err));
-        errorObj.response = err.response ? { data: err.response.data, status: err.response.status } : undefined;
-        throw errorObj;
+        throw normalizeApiError(err, 'Login failed');
     }
 }
 
@@ -84,8 +65,7 @@ export async function logoutUser(){
         };
     }catch(err){
         localStorage.removeItem('token');
-        const errorObj = new Error(getErrorMessage(err));
-        throw errorObj;
+        throw normalizeApiError(err, 'Logout failed');
     }
 }
 
@@ -94,8 +74,7 @@ export async function getUser(){
         const res = await API_URL.get('auth/me');
         return res.data;
     }catch(err){
-        const errorObj = new Error(getErrorMessage(err));
-        throw errorObj;
+        throw normalizeApiError(err, 'Unable to fetch user profile');
     }
 }
 
@@ -104,8 +83,7 @@ export async function forgotPassword(email){
         const res = await API_URL.post('auth/forgot-password', { email });
         return res.data;
     }catch(err){
-        const errorObj = new Error(getErrorMessage(err));
-        throw errorObj;
+        throw normalizeApiError(err, 'Unable to process password reset request');
     }
 }
 
@@ -114,7 +92,6 @@ export async function resetPassword(token, password){
         const res = await API_URL.post('auth/reset-password', { token, password });
         return res.data;
     }catch(err){
-        const errorObj = new Error(getErrorMessage(err));
-        throw errorObj;
+        throw normalizeApiError(err, 'Unable to reset password');
     }
 }

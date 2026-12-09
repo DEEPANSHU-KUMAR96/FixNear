@@ -1,6 +1,7 @@
 import Contact from "../models/contact.model.js";
 import Notification from "../models/notification.model.js";
 import User from "../models/user.model.js";
+import { guardDatabaseReady, handleControllerError } from "../utils/db-error.utils.js";
 
 export const createContact = async (req, res) => {
     const { name, email, message } = req.body ?? {};
@@ -24,11 +25,19 @@ export const createContact = async (req, res) => {
         });
     }
 
+    if (!guardDatabaseReady(res, "createContact")) {
+        return;
+    }
+
     try {
         const contact = await Contact.create(contactDetails);
 
         // Notify admins of new citizen inquiry
-        try {
+        if (!guardDatabaseReady(res, "createContact")) {
+        return;
+    }
+
+    try {
             const admins = await User.find({ role: "admin" }).select("_id").lean();
             if (admins && admins.length > 0) {
                 const adminNotifications = admins.map((admin) => ({
@@ -50,16 +59,15 @@ export const createContact = async (req, res) => {
             contact,
         });
     } catch (error) {
-        console.error("Failed to create contact:", error);
         if (error.name === "ValidationError") {
             return res.status(400).json({
                 success: false,
                 message: "Provide valid contact details.",
             });
         }
-        return res.status(500).json({
-            success: false,
-            message: "Failed to create contact",
+        return handleControllerError(res, error, {
+            context: "createContact",
+            fallbackMessage: "Failed to create contact",
         });
     }
 };

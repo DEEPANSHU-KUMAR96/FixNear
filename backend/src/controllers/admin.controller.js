@@ -8,6 +8,7 @@ import {
     reactivateIssueEscalation,
     resolveIssueEscalation,
 } from "../services/escalation-sla.service.js";
+import { guardDatabaseReady, handleControllerError } from "../utils/db-error.utils.js";
 
 const inquiryStatuses = ["Pending", "Reviewed", "Responded"];
 const issueStatuses = ["Reported", "In Progress", "Resolved"];
@@ -15,6 +16,9 @@ const issueStatuses = ["Reported", "In Progress", "Resolved"];
 // ── Existing inquiry handlers ──────────────────────────────────────────────────
 
 export const getAllInquiries = async (req, res) => {
+    if (!guardDatabaseReady(res, "getAllInquiries")) {
+        return;
+    }
     try {
         const inquiries = await Contact.find().sort({ createdAt: -1 });
 
@@ -29,10 +33,9 @@ export const getAllInquiries = async (req, res) => {
             inquiries,
         });
     } catch (error) {
-        console.error("Failed to fetch inquiries:", error);
-        return res.status(500).json({
-            success: false,
-            message: "Failed to fetch inquiries",
+        return handleControllerError(res, error, {
+            context: "getAllInquiries",
+            fallbackMessage: "Failed to fetch inquiries",
         });
     }
 };
@@ -53,6 +56,10 @@ export const updateInquiryStatus = async (req, res) => {
         });
     }
 
+    if (!guardDatabaseReady(res, "updateInquiryStatus")) {
+        return;
+    }
+
     try {
         const inquiry = await Contact.findByIdAndUpdate(
             req.params.id,
@@ -71,10 +78,9 @@ export const updateInquiryStatus = async (req, res) => {
             inquiry,
         });
     } catch (error) {
-        console.error("Failed to update inquiry status:", error);
-        return res.status(500).json({
-            success: false,
-            message: "Failed to update inquiry status",
+        return handleControllerError(res, error, {
+            context: "updateInquiryStatus",
+            fallbackMessage: "Failed to update inquiry status",
         });
     }
 };
@@ -85,6 +91,10 @@ export const deleteInquiry = async (req, res) => {
             success: false,
             message: "Invalid inquiry ID",
         });
+    }
+
+    if (!guardDatabaseReady(res, "deleteInquiry")) {
+        return;
     }
 
     try {
@@ -100,10 +110,9 @@ export const deleteInquiry = async (req, res) => {
             message: "Inquiry deleted successfully",
         });
     } catch (error) {
-        console.error("Failed to delete inquiry:", error);
-        return res.status(500).json({
-            success: false,
-            message: "Failed to delete inquiry",
+        return handleControllerError(res, error, {
+            context: "deleteInquiry",
+            fallbackMessage: "Failed to delete inquiry",
         });
     }
 };
@@ -111,6 +120,9 @@ export const deleteInquiry = async (req, res) => {
 // ── New admin endpoints ────────────────────────────────────────────────────────
 
 export const getAdminStats = async (req, res) => {
+    if (!guardDatabaseReady(res, "getAdminStats")) {
+        return;
+    }
     try {
         const [totalUsers, totalIssues, pendingInquiries, resolvedIssues, inProgressIssues, reportedIssues] =
             await Promise.all([
@@ -134,15 +146,17 @@ export const getAdminStats = async (req, res) => {
             },
         });
     } catch (error) {
-        console.error("Failed to fetch admin stats:", error);
-        return res.status(500).json({
-            success: false,
-            message: "Failed to fetch admin stats",
+        return handleControllerError(res, error, {
+            context: "getAdminStats",
+            fallbackMessage: "Failed to fetch admin stats",
         });
     }
 };
 
 export const getAllUsers = async (req, res) => {
+    if (!guardDatabaseReady(res, "getAllUsers")) {
+        return;
+    }
     try {
         const users = await User.find()
             .select("name email role createdAt avatar")
@@ -153,15 +167,17 @@ export const getAllUsers = async (req, res) => {
             users,
         });
     } catch (error) {
-        console.error("Failed to fetch users:", error);
-        return res.status(500).json({
-            success: false,
-            message: "Failed to fetch users",
+        return handleControllerError(res, error, {
+            context: "getAllUsers",
+            fallbackMessage: "Failed to fetch users",
         });
     }
 };
 
 export const getAdminAllIssues = async (req, res) => {
+    if (!guardDatabaseReady(res, "getAdminAllIssues")) {
+        return;
+    }
     try {
         const issues = await Issue.find()
             .populate("createdBy", "name email")
@@ -172,10 +188,9 @@ export const getAdminAllIssues = async (req, res) => {
             issues,
         });
     } catch (error) {
-        console.error("Failed to fetch issues:", error);
-        return res.status(500).json({
-            success: false,
-            message: "Failed to fetch issues",
+        return handleControllerError(res, error, {
+            context: "getAdminAllIssues",
+            fallbackMessage: "Failed to fetch issues",
         });
     }
 };
@@ -195,6 +210,10 @@ export const updateAdminIssueStatus = async (req, res) => {
             success: false,
             message: "Invalid issue ID",
         });
+    }
+
+    if (!guardDatabaseReady(res, "updateAdminIssueStatus")) {
+        return;
     }
 
     try {
@@ -239,9 +258,9 @@ export const updateAdminIssueStatus = async (req, res) => {
                     rollbackErr
                 );
             });
-            return res.status(500).json({
-                success: false,
-                message: "Failed to synchronize SLA escalation state; issue status change reverted",
+            return handleControllerError(res, escalationErr, {
+                context: "updateAdminIssueStatus SLA sync",
+                fallbackMessage: "Failed to synchronize SLA escalation state; issue status change reverted",
             });
         }
 
@@ -277,10 +296,9 @@ export const updateAdminIssueStatus = async (req, res) => {
             issue,
         });
     } catch (error) {
-        console.error("Failed to update issue status:", error);
-        return res.status(500).json({
-            success: false,
-            message: "Failed to update issue status",
+        return handleControllerError(res, error, {
+            context: "updateAdminIssueStatus",
+            fallbackMessage: "Failed to update issue status",
         });
     }
 };
@@ -291,6 +309,10 @@ export const deleteAdminIssue = async (req, res) => {
             success: false,
             message: "Invalid issue ID",
         });
+    }
+
+    if (!guardDatabaseReady(res, "deleteAdminIssue")) {
+        return;
     }
 
     try {
@@ -311,10 +333,9 @@ export const deleteAdminIssue = async (req, res) => {
             message: "Issue deleted successfully",
         });
     } catch (error) {
-        console.error("Failed to delete issue:", error);
-        return res.status(500).json({
-            success: false,
-            message: "Failed to delete issue",
+        return handleControllerError(res, error, {
+            context: "deleteAdminIssue",
+            fallbackMessage: "Failed to delete issue",
         });
     }
 };

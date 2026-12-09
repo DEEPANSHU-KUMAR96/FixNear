@@ -1,4 +1,5 @@
 import { createSlice } from "@reduxjs/toolkit"
+import { SERVICE_UNAVAILABLE_MESSAGE } from "../../../utils/api-error.utils"
 
 const authSlice = createSlice({
     name: "auth",
@@ -7,7 +8,8 @@ const authSlice = createSlice({
         token: null,
         isAuthenticated: false,
         error: null,
-        isLoading: false
+        isLoading: false,
+        serviceUnavailable: false
     },
     reducers: {
         registerStart: (state) => {
@@ -20,6 +22,7 @@ const authSlice = createSlice({
             state.token = action.payload.token || action.payload.accessToken || null
             state.isAuthenticated = true
             state.error = null
+            state.serviceUnavailable = false
         },
         registerFail: (state, action) => {
             state.isLoading = false
@@ -35,6 +38,7 @@ const authSlice = createSlice({
             state.token = action.payload.token || action.payload.accessToken || null
             state.isAuthenticated = true
             state.error = null
+            state.serviceUnavailable = false
         },
         loginFail: (state, action) => {
             state.isLoading = false
@@ -49,6 +53,7 @@ const authSlice = createSlice({
             state.token = null
             state.isAuthenticated = false
             state.error = null
+            state.serviceUnavailable = false
         },
         logoutFail: (state, action) => {
             state.isLoading = false
@@ -62,6 +67,20 @@ const authSlice = createSlice({
             state.user = action.payload.user
             state.isAuthenticated = true
             state.error = null
+            state.serviceUnavailable = false
+        },
+        // Backend/database temporarily unavailable — preserve existing session & token
+        getUserUnavailable: (state, action) => {
+            state.isLoading = false
+            state.serviceUnavailable = true
+            if (typeof action.payload === "string") {
+                state.error = action.payload
+            } else {
+                state.error = action.payload?.message || SERVICE_UNAVAILABLE_MESSAGE
+                if (!state.token && action.payload?.token) {
+                    state.token = action.payload.token
+                }
+            }
         },
         // Token invalid/expired on refresh — fully reset to logged-out
         getUserFail: (state, action) => {
@@ -70,6 +89,7 @@ const authSlice = createSlice({
             state.user = null
             state.token = null
             state.isAuthenticated = false
+            state.serviceUnavailable = false
         },
         forgotPasswordStart: (state) => {
             state.isLoading = true
@@ -106,6 +126,7 @@ export const {
     logoutFail,
     getUserStart,
     getUserSuccess,
+    getUserUnavailable,
     getUserFail,
     forgotPasswordStart,
     forgotPasswordSuccess,

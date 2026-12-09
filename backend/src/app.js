@@ -3,6 +3,12 @@ import cookieParser from 'cookie-parser';
 import morgan from 'morgan';
 import cors from 'cors';
 import { config } from './config/config.js';
+import {
+    isMongoTransientError,
+    logDatabaseOutage,
+    sanitizeDbErrorMessage,
+    sendServiceUnavailable,
+} from './utils/db-error.utils.js';
 
 import authRouter from './routes/auth.routes.js';
 import issueRouter from './routes/issue.routes.js';
@@ -46,5 +52,30 @@ app.use("/api/admin", adminRouter);
 app.use("/api/notifications", notificationRouter);
 app.use("/api/ai", aiRoutes);
 app.use("/api/representatives", representativeRouter);
+
+app.use((err, req, res, next) => {
+    if (res.headersSent) {
+        return next(err);
+    }
+
+    if (isMongoTransientError(err)) {
+        logDatabaseOutage(`${req.method} ${req.originalUrl}`, err);
+        return sendServiceUnavailable(res);
+    }
+
+    if (err?.type === "entity.parse.failed" || err?.name === "MulterError") {
+        return res.status(400).json({
+            success: false,
+            message: err.message || "Invalid request payload",
+        });
+    }
+
+    console.error(`[Unhandled Error] ${req.method} ${req.originalUrl}:`, sanitizeDbErrorMessage(err));
+    const status = typeof err?.status === "number" && err.status >= 400 && err.status < 600 ? err.status : 500;
+    return res.status(status).json({
+        success: false,
+        message: status === 503 ? "Service temporarily unavailable. Please try again." : "Internal server error",
+    });
+});
 
 export default app;

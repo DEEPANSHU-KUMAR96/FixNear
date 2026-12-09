@@ -1,4 +1,5 @@
 import axios from 'axios';
+import { normalizeApiError } from '../../../utils/api-error.utils';
 
 const Api = axios.create({
     baseURL: import.meta.env.VITE_URL || 'http://localhost:3000/api/',
@@ -32,7 +33,7 @@ export async function fetchNotifications() {
         const response = await Api.get('notifications');
         return response.data;
     } catch (err) {
-        throw err.response?.data || err;
+        throw normalizeApiError(err, 'Failed to fetch notifications');
     }
 }
 
@@ -41,7 +42,7 @@ export async function markAllNotificationsAsRead() {
         const response = await Api.patch('notifications/read-all');
         return response.data;
     } catch (err) {
-        throw err.response?.data || err;
+        throw normalizeApiError(err, 'Failed to update notifications');
     }
 }
 
@@ -50,7 +51,7 @@ export async function markNotificationAsRead(id) {
         const response = await Api.patch(`notifications/${id}/read`);
         return response.data;
     } catch (err) {
-        throw err.response?.data || err;
+        throw normalizeApiError(err, 'Failed to update notification');
     }
 }
 
@@ -59,7 +60,7 @@ export async function deleteNotification(id) {
         const response = await Api.delete(`notifications/${id}`);
         return response.data;
     } catch (err) {
-        throw err.response?.data || err;
+        throw normalizeApiError(err, 'Failed to delete notification');
     }
 }
 

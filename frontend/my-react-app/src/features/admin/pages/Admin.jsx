@@ -24,7 +24,7 @@ import JurisdictionsTab from "../components/JurisdictionsTab";
 import RepresentativeActivityTab from "../components/RepresentativeActivityTab";
 
 const Admin = () => {
-    const { isAuthenticated, user, logout } = useAuth();
+    const { isAuthenticated, serviceUnavailable, user, logout } = useAuth();
     const navigate = useNavigate();
 
     const [activeTab, setActiveTab] = useState("Dashboard");
@@ -52,12 +52,12 @@ const Admin = () => {
     const [inquiriesError, setInquiriesError] = useState("");
     const [inqUpdatingId, setInqUpdatingId] = useState("");
 
-    // Auth guard
+    // Auth guard (preserve route when backend is temporarily unavailable)
     useEffect(() => {
-        if (!isAuthenticated) {
+        if (!isAuthenticated && !serviceUnavailable) {
             navigate("/login", { replace: true });
         }
-    }, [isAuthenticated, navigate]);
+    }, [isAuthenticated, serviceUnavailable, navigate]);
 
     // Fetch all admin data (only if admin)
     useEffect(() => {

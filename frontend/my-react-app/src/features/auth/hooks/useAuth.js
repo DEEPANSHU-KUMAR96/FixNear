@@ -1,39 +1,39 @@
 import { useDispatch, useSelector } from "react-redux";
-import { 
-    registerStart, 
-    registerSuccess, 
-    registerFail, 
-    loginStart, 
-    loginSuccess, 
+import {
+    registerStart,
+    registerSuccess,
+    registerFail,
+    loginStart,
+    loginSuccess,
     loginFail,
     logoutStart,
     logoutSuccess,
     logoutFail,
     getUserStart,
     getUserSuccess,
+    getUserUnavailable,
     getUserFail,
     forgotPasswordStart,
     forgotPasswordSuccess,
     forgotPasswordFail,
     resetPasswordStart,
     resetPasswordSuccess,
-    resetPasswordFail
+    resetPasswordFail,
 } from "../state/authSlice";
-import { 
-    registerUser, 
-    loginUser, 
-    logoutUser, 
-    getUser, 
-    forgotPassword as forgotPasswordApi, 
-    resetPassword as resetPasswordApi 
+import {
+    registerUser,
+    loginUser,
+    logoutUser,
+    getUser,
+    forgotPassword as forgotPasswordApi,
+    resetPassword as resetPasswordApi,
 } from "../services/auth.service";
+import { getApiErrorMessage, isTransientUnavailableError } from "../../../utils/api-error.utils";
 
 const toSerializableError = (err) => {
     if (!err) return "An unexpected error occurred";
     if (typeof err === "string") return err;
-    if (err.response?.data?.message) return err.response.data.message;
-    if (err.message) return err.message;
-    return "An unexpected error occurred";
+    return getApiErrorMessage(err);
 };
 
 const useAuth = () => {
@@ -83,7 +83,11 @@ const useAuth = () => {
             dispatch(getUserSuccess(res));
             return res;
         } catch (err) {
-            dispatch(getUserFail(toSerializableError(err)));
+            if (isTransientUnavailableError(err)) {
+                dispatch(getUserUnavailable(toSerializableError(err)));
+            } else {
+                dispatch(getUserFail(toSerializableError(err)));
+            }
             throw err;
         }
     };
@@ -112,14 +116,14 @@ const useAuth = () => {
         }
     };
 
-    return { 
+    return {
         ...authState,
-        register, 
-        login, 
-        logout, 
-        getCurrentUser, 
-        forgotPassword, 
-        resetPassword 
+        register,
+        login,
+        logout,
+        getCurrentUser,
+        forgotPassword,
+        resetPassword,
     };
 };
 

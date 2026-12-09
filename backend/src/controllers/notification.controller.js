@@ -1,8 +1,12 @@
 import Notification from "../models/notification.model.js";
 import Issue from "../models/issue.model.js";
 import Contact from "../models/contact.model.js";
+import { guardDatabaseReady, handleControllerError } from "../utils/db-error.utils.js";
 
 export const getNotifications = async (req, res) => {
+    if (!guardDatabaseReady(res, "getNotifications")) {
+        return;
+    }
     try {
         const userId = req.user._id;
 
@@ -110,15 +114,17 @@ export const getNotifications = async (req, res) => {
             unreadCount,
         });
     } catch (error) {
-        console.error("Failed to fetch notifications:", error);
-        return res.status(500).json({
-            success: false,
-            message: "Error fetching notifications",
+        return handleControllerError(res, error, {
+            context: "getNotifications",
+            fallbackMessage: "Error fetching notifications",
         });
     }
 };
 
 export const markAllAsRead = async (req, res) => {
+    if (!guardDatabaseReady(res, "markAllAsRead")) {
+        return;
+    }
     try {
         await Notification.updateMany(
             { userId: req.user._id, read: false },
@@ -130,15 +136,17 @@ export const markAllAsRead = async (req, res) => {
             message: "All notifications marked as read",
         });
     } catch (error) {
-        console.error("Failed to mark all notifications as read:", error);
-        return res.status(500).json({
-            success: false,
-            message: "Error updating notifications",
+        return handleControllerError(res, error, {
+            context: "markAllAsRead",
+            fallbackMessage: "Error updating notifications",
         });
     }
 };
 
 export const markAsRead = async (req, res) => {
+    if (!guardDatabaseReady(res, "markAsRead")) {
+        return;
+    }
     try {
         const notification = await Notification.findOneAndUpdate(
             { _id: req.params.id, userId: req.user._id },
@@ -158,15 +166,17 @@ export const markAsRead = async (req, res) => {
             notification,
         });
     } catch (error) {
-        console.error("Failed to mark notification as read:", error);
-        return res.status(500).json({
-            success: false,
-            message: "Error updating notification",
+        return handleControllerError(res, error, {
+            context: "markAsRead",
+            fallbackMessage: "Error updating notification",
         });
     }
 };
 
 export const deleteNotification = async (req, res) => {
+    if (!guardDatabaseReady(res, "deleteNotification")) {
+        return;
+    }
     try {
         const notification = await Notification.findOneAndDelete({
             _id: req.params.id,
@@ -185,10 +195,9 @@ export const deleteNotification = async (req, res) => {
             message: "Notification deleted successfully",
         });
     } catch (error) {
-        console.error("Failed to delete notification:", error);
-        return res.status(500).json({
-            success: false,
-            message: "Error deleting notification",
+        return handleControllerError(res, error, {
+            context: "deleteNotification",
+            fallbackMessage: "Error deleting notification",
         });
     }
 };

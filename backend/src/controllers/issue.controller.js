@@ -15,6 +15,7 @@ import { uploadIssueImage } from "../services/imagekit.service.js";
 import { lookupRepresentativesForPoint } from "../services/representative-mapping.service.js";
 import { toIssueView, toPublicIssueView } from "../utils/issue-view.utils.js";
 import { parseCoordinate } from "../utils/representative-mapping.utils.js";
+import { guardDatabaseReady, handleControllerError } from "../utils/db-error.utils.js";
 
 const unavailableRepresentativeContext = (code, message) => ({
     mappingStatus: "unavailable",
@@ -154,6 +155,10 @@ export const createIssue = async (req, res) => {
     }
 
 
+    if (!guardDatabaseReady(res, "createIssue")) {
+        return;
+    }
+
     try {
         const uploadedImage = await uploadImageFromRequest(req, res);
         if (uploadedImage === false) return;
@@ -220,7 +225,6 @@ export const createIssue = async (req, res) => {
             issue,
         });
     } catch (error) {
-        console.error("Failed to create issue:", error);
         if (error.name === "ValidationError") {
             const messages = Object.values(error.errors).map(val => val.message);
             return res.status(400).json({
@@ -228,14 +232,18 @@ export const createIssue = async (req, res) => {
                 message: messages.join('. '),
             });
         }
-        return res.status(500).json({
-            success: false,
-            message: "Error creating issue",
+        return handleControllerError(res, error, {
+            context: "createIssue",
+            fallbackMessage: "Error creating issue",
         });
     }
 };
 
 export const getAllIssues = async (req, res) => {
+    if (!guardDatabaseReady(res, "getAllIssues")) {
+        return;
+    }
+
     try {
         const issues = await Issue.find()
             .select("-createdBy -geoLocation -representativeContext")
@@ -253,15 +261,18 @@ export const getAllIssues = async (req, res) => {
             issues: issues.map((issue) => toPublicIssueView(issue, req.user?._id)),
         });
     } catch (error) {
-        console.error("Failed to fetch all issues:", error);
-        return res.status(500).json({
-            success: false,
-            message: "Error fetching all issues",
+        return handleControllerError(res, error, {
+            context: "getAllIssues",
+            fallbackMessage: "Error fetching all issues",
         });
     }
 };
 
 export const getIssue = async (req, res) => {
+    if (!guardDatabaseReady(res, "getIssue")) {
+        return;
+    }
+
     try {
         const issues = await Issue.find({ createdBy: req.user._id }).sort({ _id: -1 });
 
@@ -277,10 +288,9 @@ export const getIssue = async (req, res) => {
             issues: issues.map((issue) => toIssueView(issue, req.user._id)),
         });
     } catch (error) {
-        console.error("Failed to get issues:", error);
-        return res.status(500).json({
-            success: false,
-            message: "Error getting issues",
+        return handleControllerError(res, error, {
+            context: "getIssue",
+            fallbackMessage: "Error getting issues",
         });
     }
 };
@@ -291,6 +301,9 @@ export const getSingleIssue = async (req, res) => {
             success: false,
             message: "Invalid issue ID",
         });
+    }
+    if (!guardDatabaseReady(res, "getSingleIssue")) {
+        return;
     }
     try {
         const issue = await Issue.findById(req.params.id);
@@ -315,10 +328,9 @@ export const getSingleIssue = async (req, res) => {
             issue: toIssueView(issue, req.user._id),
         });
     } catch (error) {
-        console.error("Failed to get issue:", error);
-        return res.status(500).json({
-            success: false,
-            message: "Error getting issue",
+        return handleControllerError(res, error, {
+            context: "getSingleIssue",
+            fallbackMessage: "Error getting issue",
         });
     }
 };
@@ -384,6 +396,10 @@ export const updateIssue = async (req, res) => {
         } else {
             updatedGeoLocation = null;
         }
+    }
+
+    if (!guardDatabaseReady(res, "updateIssue")) {
+        return;
     }
 
     try {
@@ -460,11 +476,15 @@ export const updateIssue = async (req, res) => {
                 );
             });
             const isScheduleError = escalationErr?.message?.includes("Escalation deadline");
-            return res.status(isScheduleError ? 400 : 500).json({
-                success: false,
-                message: isScheduleError
-                    ? escalationErr.message
-                    : "Failed to synchronize SLA escalation state for issue update",
+            if (isScheduleError) {
+                return res.status(400).json({
+                    success: false,
+                    message: escalationErr.message,
+                });
+            }
+            return handleControllerError(res, escalationErr, {
+                context: "updateIssue SLA sync",
+                fallbackMessage: "Failed to synchronize SLA escalation state for issue update",
             });
         }
         return res.status(200).json({
@@ -481,15 +501,18 @@ export const updateIssue = async (req, res) => {
             });
         }
 
-        console.error("Failed to update issue:", error);
-        return res.status(500).json({
-            success: false,
-            message: "Error updating issue",
+        return handleControllerError(res, error, {
+            context: "updateIssue",
+            fallbackMessage: "Error updating issue",
         });
     }
 };
 
 export const deleteIssue = async (req, res) => {
+    if (!guardDatabaseReady(res, "deleteIssue")) {
+        return;
+    }
+
     try {
         const issue = await Issue.findOneAndDelete({
             _id: req.params.id,
@@ -512,10 +535,9 @@ export const deleteIssue = async (req, res) => {
             message: "Issue deleted successfully"
         });
     } catch (error) {
-        console.error("Failed to delete issue:", error);
-        return res.status(500).json({
-            success: false,
-            message: "Error deleting issue",
+        return handleControllerError(res, error, {
+            context: "deleteIssue",
+            fallbackMessage: "Error deleting issue",
         });
     }
 };
@@ -526,6 +548,10 @@ export const updateIssueStatus = async (req, res) => {
             success: false,
             message: "Access denied. Only admin can change issue status.",
         });
+    }
+
+    if (!guardDatabaseReady(res, "updateIssueStatus")) {
+        return;
     }
 
     try {
@@ -587,9 +613,9 @@ export const updateIssueStatus = async (req, res) => {
                     rollbackErr
                 );
             });
-            return res.status(500).json({
-                success: false,
-                message: "Failed to synchronize SLA escalation state; issue status change reverted",
+            return handleControllerError(res, escalationErr, {
+                context: "updateIssueStatus SLA sync",
+                fallbackMessage: "Failed to synchronize SLA escalation state; issue status change reverted",
             });
         }
 
@@ -619,10 +645,9 @@ export const updateIssueStatus = async (req, res) => {
         });
 
     } catch (error) {
-        console.error("Failed to update issue status:", error);
-        return res.status(500).json({
-            success: false,
-            message: "Error updating issue status",
+        return handleControllerError(res, error, {
+            context: "updateIssueStatus",
+            fallbackMessage: "Error updating issue status",
         });
     }
 };
@@ -635,6 +660,10 @@ export const searchIssues = async (req, res) => {
             success: false,
             message: "Search must be a string of 100 characters or fewer",
         });
+    }
+
+    if (!guardDatabaseReady(res, "searchIssues")) {
+        return;
     }
 
     try {
@@ -662,15 +691,18 @@ export const searchIssues = async (req, res) => {
             issues: issues.map((issue) => toIssueView(issue, req.user._id)),
         });
     } catch (error) {
-        console.error("Failed to search issues:", error);
-        return res.status(500).json({
-            success: false,
-            message: "Error searching issues",
+        return handleControllerError(res, error, {
+            context: "searchIssues",
+            fallbackMessage: "Error searching issues",
         });
     }
 };
 
 export const toggleUpvoteIssue = async (req, res) => {
+    if (!guardDatabaseReady(res, "toggleUpvoteIssue")) {
+        return;
+    }
+
     try {
         const issueId = req.params.id;
         const userId = req.user._id;
@@ -724,10 +756,9 @@ export const toggleUpvoteIssue = async (req, res) => {
             issue: publicIssue,
         });
     } catch (error) {
-        console.error("Failed to toggle upvote:", error);
-        return res.status(500).json({
-            success: false,
-            message: "Error processing upvote",
+        return handleControllerError(res, error, {
+            context: "toggleUpvoteIssue",
+            fallbackMessage: "Error processing upvote",
         });
     }
 };
