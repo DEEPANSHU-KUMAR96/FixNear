@@ -2631,7 +2631,10 @@ test("33. Invalid, inactive, or misconfigured rules do not starve valid pending 
         priority: "High",
         isActive: true,
         slaHours: 12,
-        escalationLevels: [{ level: 1, afterHours: 12, targetOfficeTypes: ["Ward Councillor"] }],
+        escalationLevels: [
+            { level: 1, afterHours: 12, targetOfficeTypes: ["Ward Councillor"] },
+            { level: 2, afterHours: 24, targetOfficeTypes: ["Municipal Officer"] },
+        ],
     });
     await env.IssueModel.create({
         _id: "issue-valid",
@@ -3002,6 +3005,7 @@ test("40. Old rule failed attempt retry delay does not stall new rule, while del
         slaHours: 12,
         escalationLevels: [
             { level: 1, afterHours: 12, targetOfficeTypes: ["Ward Councillor"] },
+            { level: 2, afterHours: 24, targetOfficeTypes: ["Municipal Officer"] },
         ],
     });
 
