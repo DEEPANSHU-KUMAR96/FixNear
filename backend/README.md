@@ -1,4 +1,8 @@
-# backend
+# FixNear Backend
+
+The FixNear backend is an Express API running on Bun with MongoDB persistence. For repository-wide setup, environment variables, tests, and architecture, start with the [project README](../README.md) and [developer setup guide](../docs/development.md).
+
+This runbook covers backend-specific admin access, image uploads, representative operations, and safe SLA email reconciliation.
 
 ## Admin access
 
@@ -13,19 +17,14 @@ db.users.updateOne(
 
 Admins can review and manage contact form submissions from `/admin`. The API endpoints are protected by both authentication and the admin role.
 
-To install dependencies:
+To install dependencies and start the development server:
 
 ```bash
 bun install
+bun run dev
 ```
 
-To run:
-
-```bash
-bun run server.js
-```
-
-This project was created using `bun init` in bun v1.4.2. [Bun](https://bun.com) is a fast all-in-one JavaScript runtime.
+Run the backend test suite with `bun test`.
 
 ## Issue photo uploads
 
@@ -50,7 +49,7 @@ Jurisdictions support wards, assembly and parliamentary constituencies, municipa
 
 ### Citizen endpoints
 
-These endpoints require authentication unless stated otherwise. Issue mapping and escalation history are limited to the issue owner and admins; sending email or creating a WhatsApp share link is limited to the owner so an admin cannot provide consent on the citizen's behalf.
+`GET /api/representatives/lookup` and `GET /api/issues/shared/:token` are public; the shared-issue endpoint additionally requires a valid, unexpired token. Other issue-specific endpoints require authentication. Issue mapping and notification history are limited to the issue owner and admins; sending email or creating a WhatsApp share link is limited to the owner so an admin cannot provide consent on the citizen's behalf.
 
 | Endpoint | Purpose |
 | --- | --- |
