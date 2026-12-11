@@ -11,8 +11,7 @@ html {
   font-family: system-ui, -apple-system, BlinkMacSystemFont, 'Segoe UI', Roboto, Oxygen, Ubuntu, Cantarell, 'Open Sans', 'Helvetica Neue', sans-serif;
 }
 
-/* Isolate Leaflet stacking inside the container so navbars/modals always stay above the map,
-   while keeping open popups legible above map controls */
+/* Isolate Leaflet stacking inside maps so navbars/modals stay above maps */
 .leaflet-container {
   font-family: inherit;
   border-radius: 0.75rem;
@@ -20,23 +19,30 @@ html {
   z-index: 0;
 }
 
-.leaflet-map-pane {
+/* Inside AdminMapTab, keep container un-isolated so map panes, controls, and legend pill share one context
+   with strict layering: tiles (200) < markers (600) < legend (670) < controls (680) < popups (700) */
+.admin-map-shell .leaflet-container {
+  isolation: auto;
   z-index: auto;
 }
 
-.leaflet-top,
-.leaflet-bottom,
-.leaflet-control {
-  z-index: 10;
+.admin-map-shell .leaflet-map-pane {
+  z-index: auto;
 }
 
-.leaflet-popup-pane {
-  z-index: 20;
+.admin-map-shell .leaflet-top,
+.admin-map-shell .leaflet-bottom,
+.admin-map-shell .leaflet-control {
+  z-index: 680;
+}
+
+.admin-map-shell .leaflet-popup-pane {
+  z-index: 700;
 }
 
 .custom-issue-popup .leaflet-popup-content-wrapper {
   border-radius: 0.875rem;
-  max-width: calc(100vw - 2.75rem);
+  max-width: calc(100vw - 3rem);
 }
 
 .custom-issue-popup .leaflet-popup-close-button {
@@ -49,8 +55,8 @@ html {
 
 @media (max-width: 640px) {
   .custom-issue-popup .leaflet-popup-content {
-    margin: 10px 14px 10px 12px !important;
-    width: min(260px, calc(100vw - 5rem)) !important;
+    margin: 10px 14px 10px 11px !important;
+    width: min(232px, calc(100vw - 5.5rem)) !important;
     max-height: 270px;
     overflow-y: auto;
     padding-right: 4px;

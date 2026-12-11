@@ -1,5 +1,5 @@
 import { useState, useMemo, useEffect, useRef } from 'react';
-import { MapContainer, TileLayer, Marker, Popup, ZoomControl, useMap } from 'react-leaflet';
+import { MapContainer, TileLayer, Marker, Popup, useMap } from 'react-leaflet';
 import L from 'leaflet';
 import Spinner from './Spinner';
 import ErrorBanner from './ErrorBanner';
@@ -346,147 +346,143 @@ export default function AdminMapTab({
                     {/* Map Container */}
                     <div
                         ref={mapWrapperRef}
-                        className="relative flex flex-col overflow-hidden rounded-2xl border border-slate-200/80 bg-white shadow-sm lg:col-span-3"
+                        className="admin-map-shell relative isolate z-0 overflow-hidden rounded-2xl border border-slate-200/80 bg-white shadow-sm lg:col-span-3 h-[430px] sm:h-[580px] lg:h-[640px]"
                     >
-                        <div className="relative h-[420px] sm:h-[580px] lg:h-[640px] w-full">
-                            <MapContainer
-                                center={defaultCenter}
-                                zoom={12}
-                                zoomControl={false}
-                                scrollWheelZoom={true}
-                                style={{ width: '100%', height: '100%' }}
-                            >
-                                <ZoomControl position="bottomright" />
-                                <TileLayer
-                                    attribution='&copy; <a href="https://www.openstreetmap.org/copyright">OpenStreetMap</a> contributors'
-                                    url="https://{s}.tile.openstreetmap.org/{z}/{x}/{y}.png"
-                                />
+                        <MapContainer
+                            center={defaultCenter}
+                            zoom={12}
+                            scrollWheelZoom={true}
+                            style={{ width: '100%', height: '100%' }}
+                        >
+                            <TileLayer
+                                attribution='&copy; <a href="https://www.openstreetmap.org/copyright">OpenStreetMap</a> contributors'
+                                url="https://{s}.tile.openstreetmap.org/{z}/{x}/{y}.png"
+                            />
 
-                                <FitBounds positions={allPositions} />
-                                <MapController targetPos={targetPos} />
+                            <FitBounds positions={allPositions} />
+                            <MapController targetPos={targetPos} />
 
-                                {filteredIssues.map(({ issue, latLng }) => {
-                                    const icon = createMarkerIcon(issue.status);
+                            {filteredIssues.map(({ issue, latLng }) => {
+                                const icon = createMarkerIcon(issue.status);
 
-                                    return (
-                                        <Marker
-                                            key={issue._id}
-                                            position={latLng}
-                                            icon={icon}
-                                            ref={(ref) => {
-                                                if (ref) markerRefs.current[issue._id] = ref;
-                                            }}
-                                            eventHandlers={{
-                                                click: () => setSelectedIssueId(issue._id),
-                                            }}
+                                return (
+                                    <Marker
+                                        key={issue._id}
+                                        position={latLng}
+                                        icon={icon}
+                                        ref={(ref) => {
+                                            if (ref) markerRefs.current[issue._id] = ref;
+                                        }}
+                                        eventHandlers={{
+                                            click: () => setSelectedIssueId(issue._id),
+                                        }}
+                                    >
+                                        <Popup
+                                            className="custom-issue-popup"
+                                            minWidth={210}
+                                            maxWidth={300}
+                                            autoPan={true}
+                                            autoPanPaddingTopLeft={[44, 12]}
+                                            autoPanPaddingBottomRight={[12, 58]}
                                         >
-                                            <Popup
-                                                className="custom-issue-popup"
-                                                minWidth={210}
-                                                maxWidth={300}
-                                                autoPan={true}
-                                                autoPanPaddingTopLeft={[12, 16]}
-                                                autoPanPaddingBottomRight={[12, 48]}
-                                            >
-                                                <div className="p-0.5 space-y-2 text-slate-800">
-                                                    {/* Header: Title + Category */}
-                                                    <div>
-                                                        <div className="flex flex-wrap items-center justify-between gap-1.5 pr-5 mb-1">
-                                                            <span className="inline-block rounded-md bg-slate-100 px-2 py-0.5 text-[10px] font-bold uppercase tracking-wider text-slate-700">
-                                                                {issue.category}
-                                                            </span>
-                                                            <span
-                                                                className={`rounded-full px-2 py-0.5 text-[10px] font-bold ${
-                                                                    issue.priority === 'High'
-                                                                        ? 'bg-rose-100 text-rose-700'
-                                                                        : issue.priority === 'Medium'
-                                                                        ? 'bg-amber-100 text-amber-700'
-                                                                        : 'bg-emerald-100 text-emerald-700'
-                                                                }`}
-                                                            >
-                                                                {issue.priority} Priority
-                                                            </span>
-                                                        </div>
-                                                        <h4 className="text-xs font-bold text-slate-900 leading-snug break-words">
-                                                            {issue.title}
-                                                        </h4>
+                                            <div className="p-0.5 space-y-1.5 sm:space-y-2 text-slate-800">
+                                                {/* Header: Title + Category */}
+                                                <div>
+                                                    <div className="flex flex-wrap items-center justify-between gap-1 pr-5 mb-1">
+                                                        <span className="inline-block rounded-md bg-slate-100 px-1.5 py-0.5 sm:px-2 text-[9px] sm:text-[10px] font-bold uppercase tracking-wider text-slate-700">
+                                                            {issue.category}
+                                                        </span>
+                                                        <span
+                                                            className={`rounded-full px-1.5 py-0.5 sm:px-2 text-[9px] sm:text-[10px] font-bold ${
+                                                                issue.priority === 'High'
+                                                                    ? 'bg-rose-100 text-rose-700'
+                                                                    : issue.priority === 'Medium'
+                                                                    ? 'bg-amber-100 text-amber-700'
+                                                                    : 'bg-emerald-100 text-emerald-700'
+                                                            }`}
+                                                        >
+                                                            {issue.priority} Priority
+                                                        </span>
                                                     </div>
-
-                                                    {/* Image Thumbnail if available */}
-                                                    {issue.image && (
-                                                        <div className="overflow-hidden rounded-lg border border-slate-200">
-                                                            <img
-                                                                src={issue.image}
-                                                                alt={issue.title}
-                                                                className="h-24 sm:h-28 w-full object-cover hover:scale-105 transition-transform duration-200"
-                                                            />
-                                                        </div>
-                                                    )}
-
-                                                    {/* Description */}
-                                                    <p className="text-[11px] text-slate-600 line-clamp-3 leading-relaxed">
-                                                        {issue.description}
-                                                    </p>
-
-                                                    {/* Location Address */}
-                                                    <div className="flex items-start gap-1.5 text-[11px] text-slate-500 pt-1 border-t border-slate-100">
-                                                        <span className="text-slate-400 shrink-0">📍</span>
-                                                        <span className="line-clamp-2 break-words">{issue.location}</span>
-                                                    </div>
-
-                                                    {/* Reporter & Date */}
-                                                    <div className="flex flex-wrap items-center justify-between gap-1 text-[10px] text-slate-400 pt-1">
-                                                        <span className="truncate max-w-[120px]">👤 {issue.createdBy?.name || 'Citizen'}</span>
-                                                        <span>{fmtDate(issue.createdAt)}</span>
-                                                    </div>
-
-                                                    {/* Status Action Form */}
-                                                    <div className="pt-2 border-t border-slate-100 space-y-1.5">
-                                                        <div className="flex flex-wrap items-center justify-between gap-2">
-                                                            <label className="text-[10px] font-bold uppercase tracking-wider text-slate-500">
-                                                                Update Status:
-                                                            </label>
-                                                            <select
-                                                                value={issue.status}
-                                                                disabled={updatingId === issue._id}
-                                                                onChange={(e) => {
-                                                                    if (typeof onStatusChange === 'function') {
-                                                                        onStatusChange(issue._id, e.target.value);
-                                                                    }
-                                                                }}
-                                                                className="rounded-lg border border-slate-300 bg-white px-2 py-1 text-xs font-semibold text-slate-800 disabled:opacity-50 cursor-pointer"
-                                                            >
-                                                                <option value="Reported">Reported</option>
-                                                                <option value="In Progress">In Progress</option>
-                                                                <option value="Resolved">Resolved</option>
-                                                            </select>
-                                                        </div>
-
-                                                        {/* View in Issues Tab Button */}
-                                                        {typeof onSelectIssue === 'function' && (
-                                                            <button
-                                                                type="button"
-                                                                onClick={() => onSelectIssue(issue._id)}
-                                                                className="w-full mt-1 flex items-center justify-center gap-1 rounded-lg bg-indigo-50 px-2 py-1.5 text-[11px] font-bold text-indigo-700 hover:bg-indigo-100 transition cursor-pointer"
-                                                            >
-                                                                <span>📋</span>
-                                                                <span>Manage in Issue Table</span>
-                                                            </button>
-                                                        )}
-                                                    </div>
+                                                    <h4 className="text-[11px] sm:text-xs font-bold text-slate-900 leading-snug break-words">
+                                                        {issue.title}
+                                                    </h4>
                                                 </div>
-                                            </Popup>
-                                        </Marker>
-                                    );
-                                })}
-                            </MapContainer>
-                        </div>
 
-                        {/* Floating Map Legend on tablet/desktop; docked footer strip on mobile */}
-                        <div className="flex flex-wrap items-center justify-center sm:justify-start gap-x-4 gap-y-1.5 border-t border-slate-100 bg-slate-50/90 px-3 py-2 text-[11px] font-semibold text-slate-700 sm:absolute sm:bottom-3 sm:left-3 sm:z-[450] sm:rounded-xl sm:border sm:border-slate-200/90 sm:bg-white/95 sm:shadow-lg sm:backdrop-blur-md">
+                                                {/* Image Thumbnail if available */}
+                                                {issue.image && (
+                                                    <div className="overflow-hidden rounded-lg border border-slate-200">
+                                                        <img
+                                                            src={issue.image}
+                                                            alt={issue.title}
+                                                            className="h-16 sm:h-28 w-full object-cover hover:scale-105 transition-transform duration-200"
+                                                        />
+                                                    </div>
+                                                )}
+
+                                                {/* Description */}
+                                                <p className="text-[10px] sm:text-[11px] text-slate-600 line-clamp-2 sm:line-clamp-3 leading-snug sm:leading-relaxed">
+                                                    {issue.description}
+                                                </p>
+
+                                                {/* Location Address */}
+                                                <div className="flex items-start gap-1 text-[10px] sm:text-[11px] text-slate-500 pt-1 border-t border-slate-100">
+                                                    <span className="text-slate-400 shrink-0">📍</span>
+                                                    <span className="line-clamp-1 sm:line-clamp-2 break-words">{issue.location}</span>
+                                                </div>
+
+                                                {/* Reporter & Date */}
+                                                <div className="flex flex-wrap items-center justify-between gap-1 text-[9px] sm:text-[10px] text-slate-400 pt-0.5 sm:pt-1">
+                                                    <span className="truncate max-w-[100px] sm:max-w-[130px]">👤 {issue.createdBy?.name || 'Citizen'}</span>
+                                                    <span>{fmtDate(issue.createdAt)}</span>
+                                                </div>
+
+                                                {/* Status Action Form */}
+                                                <div className="pt-1.5 sm:pt-2 border-t border-slate-100 space-y-1.5">
+                                                    <div className="flex flex-wrap items-center justify-between gap-1.5">
+                                                        <label className="text-[9px] sm:text-[10px] font-bold uppercase tracking-wider text-slate-500">
+                                                            Update Status:
+                                                        </label>
+                                                        <select
+                                                            value={issue.status}
+                                                            disabled={updatingId === issue._id}
+                                                            onChange={(e) => {
+                                                                if (typeof onStatusChange === 'function') {
+                                                                    onStatusChange(issue._id, e.target.value);
+                                                                }
+                                                            }}
+                                                            className="rounded-lg border border-slate-300 bg-white px-1.5 py-0.5 sm:px-2 sm:py-1 text-[11px] sm:text-xs font-semibold text-slate-800 disabled:opacity-50 cursor-pointer"
+                                                        >
+                                                            <option value="Reported">Reported</option>
+                                                            <option value="In Progress">In Progress</option>
+                                                            <option value="Resolved">Resolved</option>
+                                                        </select>
+                                                    </div>
+
+                                                    {/* View in Issues Tab Button */}
+                                                    {typeof onSelectIssue === 'function' && (
+                                                        <button
+                                                            type="button"
+                                                            onClick={() => onSelectIssue(issue._id)}
+                                                            className="w-full mt-0.5 flex items-center justify-center gap-1 rounded-lg bg-indigo-50 px-2 py-1 sm:py-1.5 text-[10px] sm:text-[11px] font-bold text-indigo-700 hover:bg-indigo-100 transition cursor-pointer"
+                                                        >
+                                                            <span>📋</span>
+                                                            <span>Manage in Issue Table</span>
+                                                        </button>
+                                                    )}
+                                                </div>
+                                            </div>
+                                        </Popup>
+                                    </Marker>
+                                );
+                            })}
+                        </MapContainer>
+
+                        {/* Floating Map Legend Card kept on the map at all viewports */}
+                        <div className="absolute bottom-6 left-2.5 sm:bottom-4 sm:left-4 z-[670] flex flex-wrap items-center gap-2 sm:gap-3 rounded-lg sm:rounded-xl border border-slate-200/90 bg-white/95 px-2.5 py-1 sm:px-3 sm:py-2 text-[10px] sm:text-[11px] font-semibold text-slate-700 shadow-lg backdrop-blur-md max-w-[calc(100%-1.25rem)]">
                             {STATUS_LEGEND.map(({ label, dotClass }) => (
-                                <span key={label} className="flex items-center gap-1.5">
-                                    <span className={`h-2.5 w-2.5 rounded-full ${dotClass}`}></span>
+                                <span key={label} className="flex items-center gap-1">
+                                    <span className={`h-2 w-2 sm:h-2.5 sm:w-2.5 rounded-full ${dotClass}`}></span>
                                     {label}
                                 </span>
                             ))}
