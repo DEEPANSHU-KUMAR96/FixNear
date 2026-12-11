@@ -20,24 +20,33 @@ import representativeRouter from './routes/representative.routes.js';
 
 const app = express();
 
+
 const allowedOrigins = [
     'http://localhost:5173',
     'http://127.0.0.1:5173',
     config.FRONTEND_URL
-].filter(Boolean);
+]
+    .filter(Boolean)
+    .map(origin => origin.trim().replace(/\/$/, ''));
 
 app.use(cors({
     origin: function (origin, callback) {
-        // allow requests with no origin (like mobile apps, curl, postman)
-        if (!origin || allowedOrigins.includes(origin) || origin.startsWith('http://localhost:')) {
+        if (
+            !origin ||
+            allowedOrigins.includes(origin.replace(/\/$/, '')) ||
+            origin.startsWith('http://localhost:')
+        ) {
             return callback(null, true);
         }
+
+        console.error('[CORS] Blocked origin:', origin);
         return callback(new Error('Not allowed by CORS'));
     },
     credentials: true,
     methods: ['GET', 'POST', 'PUT', 'DELETE', 'PATCH', 'OPTIONS'],
     allowedHeaders: ['Content-Type', 'Authorization', 'X-Requested-With']
 }));
+
 
 app.use(express.urlencoded({ extended: true }));
 app.use(express.json({ limit: "10mb" }));
