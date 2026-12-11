@@ -4,6 +4,7 @@ import './app/App.css'
 import App from './app/App.jsx'
 import { store } from './app/srore'
 import { Provider } from 'react-redux'
+import { registerServiceWorker } from './pwa/register-sw'
 
 createRoot(document.getElementById('root')).render(
   <StrictMode>
@@ -12,3 +13,5 @@ createRoot(document.getElementById('root')).render(
     </Provider>
   </StrictMode>,
 )
+
+registerServiceWorker()
