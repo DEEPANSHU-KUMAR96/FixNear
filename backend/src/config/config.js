@@ -62,5 +62,5 @@ export const config = {
     GMAIL_REFRESH_TOKEN: process.env.GMAIL_REFRESH_TOKEN,
     GMAIL_SENDER_EMAIL: process.env.GMAIL_SENDER_EMAIL,
     FRONTEND_URL: process.env.FRONTEND_URL || "http://localhost:5173",
-    NODE_ENV: process.env.NODE_ENV
+    NODE_ENV: process.env.NODE_ENV || "development",
 };
